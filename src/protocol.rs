@@ -6,8 +6,10 @@ pub const MSG_DISCOVER: u8 = 0x01;
 pub const MSG_OFFER: u8 = 0x02;
 pub const MSG_STATE: u8 = 0x03;
 pub const MSG_DISCONNECT: u8 = 0x04;
+pub const MSG_RUMBLE: u8 = 0x05;
 
 pub const STATE_PACKET_LEN: usize = 20;
+pub const RUMBLE_PACKET_LEN: usize = 8;
 
 // Standard Xbox 360 button bitmask
 pub const BTN_A: u16 = 1 << 0;
@@ -37,6 +39,14 @@ pub struct GamepadState {
     pub ry: i16,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RumbleState {
+    /// Low-frequency / heavy motor intensity (0..=255).
+    pub large: u8,
+    /// High-frequency / light motor intensity (0..=255).
+    pub small: u8,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Packet {
     Discover,
@@ -50,6 +60,10 @@ pub enum Packet {
     },
     Disconnect {
         controller_id: u8,
+    },
+    Rumble {
+        controller_id: u8,
+        rumble: RumbleState,
     },
 }
 
@@ -115,6 +129,20 @@ impl Packet {
         ]
     }
 
+    #[inline]
+    pub fn encode_rumble(controller_id: u8, rumble: RumbleState) -> [u8; RUMBLE_PACKET_LEN] {
+        [
+            MAGIC[0],
+            MAGIC[1],
+            MAGIC[2],
+            MAGIC[3],
+            MSG_RUMBLE,
+            controller_id,
+            rumble.large,
+            rumble.small,
+        ]
+    }
+
     pub fn decode(buf: &[u8]) -> Option<Self> {
         if buf.len() < 6 || buf[0..4] != MAGIC {
             return None;
@@ -168,6 +196,18 @@ impl Packet {
             MSG_DISCONNECT => Some(Self::Disconnect {
                 controller_id: buf[5],
             }),
+            MSG_RUMBLE => {
+                if buf.len() < RUMBLE_PACKET_LEN {
+                    return None;
+                }
+                Some(Self::Rumble {
+                    controller_id: buf[5],
+                    rumble: RumbleState {
+                        large: buf[6],
+                        small: buf[7],
+                    },
+                })
+            }
             _ => None,
         }
     }
@@ -201,7 +241,7 @@ mod tests {
     }
 
     #[test]
-    fn roundtrip_control_packets() {
+    fn roundtrip_control_and_rumble_packets() {
         assert_eq!(Packet::decode(&Packet::encode_discover()), Some(Packet::Discover));
         assert_eq!(
             Packet::decode(&Packet::encode_offer("desktop-5700x")),
@@ -213,21 +253,35 @@ mod tests {
             Packet::decode(&Packet::encode_disconnect(3)),
             Some(Packet::Disconnect { controller_id: 3 })
         );
+        let rumble = RumbleState {
+            large: 200,
+            small: 95,
+        };
+        let rbytes = Packet::encode_rumble(2, rumble);
+        assert_eq!(rbytes.len(), RUMBLE_PACKET_LEN);
+        assert_eq!(
+            Packet::decode(&rbytes),
+            Some(Packet::Rumble {
+                controller_id: 2,
+                rumble,
+            })
+        );
     }
 
     #[test]
     fn seq_wraparound_and_dedup() {
         assert!(is_newer_seq(1, 0));
-        assert!(!is_newer_seq(0, 0)); // exact duplicate rejected
-        assert!(!is_newer_seq(0, 1)); // stale packet rejected
-        assert!(is_newer_seq(0, u16::MAX)); // wraparound 65535 -> 0 accepted
-        assert!(is_newer_seq(5, u16::MAX - 2)); // wraparound across boundary accepted
-        assert!(!is_newer_seq(u16::MAX, 0)); // stale packet before wraparound rejected
+        assert!(!is_newer_seq(0, 0));
+        assert!(!is_newer_seq(0, 1));
+        assert!(is_newer_seq(0, u16::MAX));
+        assert!(is_newer_seq(5, u16::MAX - 2));
+        assert!(!is_newer_seq(u16::MAX, 0));
     }
 
     #[test]
     fn rejects_invalid_packets() {
         assert_eq!(Packet::decode(b"NOPE\x01\x01"), None);
-        assert_eq!(Packet::decode(b"PLNK\x03\x00"), None); // truncated state
+        assert_eq!(Packet::decode(b"PLNK\x03\x00"), None);
+        assert_eq!(Packet::decode(b"PLNK\x05\x00"), None); // truncated rumble
     }
 }

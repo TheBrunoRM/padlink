@@ -13,13 +13,19 @@ impl fmt::Display for PadError {
 impl std::error::Error for PadError {}
 
 // ---------------------------------------------------------------------------
-// Linux backend (native kernel uinput via evdev — Xbox 360 compatible)
+// Linux backend (native kernel uinput via evdev — Xbox 360 + Force Feedback)
 // ---------------------------------------------------------------------------
 #[cfg(target_os = "linux")]
 mod backend {
     use super::*;
     use evdev::uinput::{VirtualDevice, VirtualDeviceBuilder};
-    use evdev::{AbsInfo, AttributeSet, BusType, EventType, InputEvent, InputId, Key, UinputAbsSetup, AbsoluteAxisType};
+    use evdev::{
+        AbsInfo, AbsoluteAxisType, AttributeSet, BusType, EventType, FFEffectKind, FFEffectType,
+        InputEvent, InputEventKind, InputId, Key, UInputEventType, UinputAbsSetup,
+    };
+    use std::collections::HashMap;
+    use std::io;
+    use std::os::unix::io::AsRawFd;
 
     pub struct VirtualPadBus;
 
@@ -46,6 +52,9 @@ mod backend {
                 keys.insert(key);
             }
 
+            let mut ff = AttributeSet::<FFEffectType>::new();
+            ff.insert(FFEffectType::FF_RUMBLE);
+
             let stick_info = AbsInfo::new(0, -32768, 32767, 16, 128, 0);
             let trigger_info = AbsInfo::new(0, 0, 255, 0, 0, 0);
             let hat_info = AbsInfo::new(0, -1, 1, 0, 0, 0);
@@ -60,6 +69,9 @@ mod backend {
                 .input_id(InputId::new(BusType::BUS_USB, 0x045e, 0x028e, 0x0110))
                 .with_keys(&keys)
                 .map_err(|e| PadError(format!("uinput keys setup failed: {e}")))?
+                .with_ff(&ff)
+                .map_err(|e| PadError(format!("uinput ff setup failed: {e}")))?
+                .with_ff_effects_max(16)
                 .with_absolute_axis(&UinputAbsSetup::new(AbsoluteAxisType::ABS_X, stick_info))
                 .map_err(|e| PadError(format!("uinput ABS_X failed: {e}")))?
                 .with_absolute_axis(&UinputAbsSetup::new(AbsoluteAxisType::ABS_Y, stick_info))
@@ -79,12 +91,27 @@ mod backend {
                 .build()
                 .map_err(|e| PadError(format!("uinput build failed: {e}")))?;
 
-            Ok(VirtualPad { device })
+            // Set non-blocking so we can poll force-feedback events without blocking the UDP loop.
+            let fd = device.as_raw_fd();
+            unsafe {
+                let flags = libc::fcntl(fd, libc::F_GETFL);
+                if flags >= 0 {
+                    libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+                }
+            }
+
+            Ok(VirtualPad {
+                device,
+                effects: HashMap::new(),
+                last_rumble: RumbleState::default(),
+            })
         }
     }
 
     pub struct VirtualPad {
         device: VirtualDevice,
+        effects: HashMap<i16, RumbleState>,
+        last_rumble: RumbleState,
     }
 
     impl VirtualPad {
@@ -133,72 +160,138 @@ mod backend {
                 .emit(&events)
                 .map_err(|e| PadError(format!("uinput emit failed: {e}")))
         }
+
+        /// Polls non-blocking kernel force-feedback events and returns the latest rumble update.
+        pub fn poll_rumble(&mut self) -> Option<RumbleState> {
+            let mut latest: Option<RumbleState> = None;
+
+            let pending: Vec<_> = match self.device.fetch_events() {
+                Ok(iter) => iter.collect(),
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => return None,
+                Err(_) => return None,
+            };
+
+            for ev in pending {
+                match ev.kind() {
+                    InputEventKind::UInput(code) if code == UInputEventType::UI_FF_UPLOAD.0 => {
+                        if let Ok(upload) = self.device.process_ff_upload(ev) {
+                            let id = upload.effect_id();
+                            if let FFEffectKind::Rumble {
+                                strong_magnitude,
+                                weak_magnitude,
+                            } = upload.effect().kind
+                            {
+                                self.effects.insert(
+                                    id,
+                                    RumbleState {
+                                        large: (strong_magnitude >> 8) as u8,
+                                        small: (weak_magnitude >> 8) as u8,
+                                    },
+                                );
+                            }
+                        }
+                    }
+                    InputEventKind::UInput(code) if code == UInputEventType::UI_FF_ERASE.0 => {
+                        if let Ok(erase) = self.device.process_ff_erase(ev) {
+                            self.effects.remove(&(erase.effect_id() as i16));
+                        }
+                    }
+                    _ if ev.event_type() == EventType::FORCEFEEDBACK => {
+                        let effect_id = ev.code() as i16;
+                        let rumble = if ev.value() > 0 {
+                            self.effects.get(&effect_id).copied().unwrap_or_default()
+                        } else {
+                            RumbleState::default()
+                        };
+                        if rumble != self.last_rumble {
+                            self.last_rumble = rumble;
+                            latest = Some(rumble);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+
+            latest
+        }
     }
 }
 
 // ---------------------------------------------------------------------------
-// Windows backend (ViGEmBus via vigem-client — same driver as Sunshine)
+// Windows backend (ViGEmBus via vigem-rust — same driver as Sunshine + Rumble)
 // ---------------------------------------------------------------------------
 #[cfg(target_os = "windows")]
 mod backend {
     use super::*;
-    use std::sync::Arc;
-    use vigem_client::{Client, TargetId, XButtons, XGamepad, Xbox360Wired};
+    use vigem_rust::{
+        Client, ClientBuilder, NotificationReceiver, Ready, TargetHandle, X360Button,
+        X360Notification, X360Report, Xbox360,
+    };
 
     pub struct VirtualPadBus {
-        client: Arc<Client>,
+        client: Client,
     }
 
     impl VirtualPadBus {
         pub fn connect() -> Result<Self, PadError> {
-            let client = Client::connect().map_err(|e| {
-                PadError(format!(
-                    "Could not connect to ViGEmBus ({e:?}). Make sure ViGEmBus driver is installed."
-                ))
-            })?;
-            Ok(Self {
-                client: Arc::new(client),
-            })
+            let client = ClientBuilder::new()
+                .max_targets(64)
+                .connect()
+                .map_err(|e| {
+                    PadError(format!(
+                        "Could not connect to ViGEmBus ({e}). Make sure ViGEmBus driver is installed."
+                    ))
+                })?;
+            Ok(Self { client })
         }
 
         pub fn create_pad(&self, _label: &str) -> Result<VirtualPad, PadError> {
-            let mut target = Xbox360Wired::new(Arc::clone(&self.client), TargetId::XBOX360_WIRED);
-            target
-                .plugin()
-                .map_err(|e| PadError(format!("ViGEmBus plugin failed: {e:?}")))?;
-            target
-                .wait_ready()
-                .map_err(|e| PadError(format!("ViGEmBus wait_ready failed: {e:?}")))?;
-            Ok(VirtualPad { target })
+            let target = self
+                .client
+                .new_x360_target()
+                .plug()
+                .map_err(|e| PadError(format!("ViGEmBus plug failed: {e}")))?
+                .wait_for_ready()
+                .map_err(|e| PadError(format!("ViGEmBus wait_for_ready failed: {e}")))?;
+
+            let notifications = target.register_notification().ok();
+
+            Ok(VirtualPad {
+                target,
+                notifications,
+                last_rumble: RumbleState::default(),
+            })
         }
     }
 
     pub struct VirtualPad {
-        target: Xbox360Wired<Arc<Client>>,
+        target: TargetHandle<Xbox360, Ready>,
+        notifications: Option<NotificationReceiver<X360Notification>>,
+        last_rumble: RumbleState,
     }
 
     impl VirtualPad {
         pub fn update(&mut self, s: GamepadState) -> Result<(), PadError> {
-            let mut raw: u16 = 0;
+            let mut buttons = X360Button::empty();
             let b = s.buttons;
-            if b & BTN_DPAD_UP != 0 { raw |= XButtons::UP; }
-            if b & BTN_DPAD_DOWN != 0 { raw |= XButtons::DOWN; }
-            if b & BTN_DPAD_LEFT != 0 { raw |= XButtons::LEFT; }
-            if b & BTN_DPAD_RIGHT != 0 { raw |= XButtons::RIGHT; }
-            if b & BTN_START != 0 { raw |= XButtons::START; }
-            if b & BTN_BACK != 0 { raw |= XButtons::BACK; }
-            if b & BTN_LS != 0 { raw |= XButtons::LTHUMB; }
-            if b & BTN_RS != 0 { raw |= XButtons::RTHUMB; }
-            if b & BTN_LB != 0 { raw |= XButtons::LB; }
-            if b & BTN_RB != 0 { raw |= XButtons::RB; }
-            if b & BTN_GUIDE != 0 { raw |= XButtons::GUIDE; }
-            if b & BTN_A != 0 { raw |= XButtons::A; }
-            if b & BTN_B != 0 { raw |= XButtons::B; }
-            if b & BTN_X != 0 { raw |= XButtons::X; }
-            if b & BTN_Y != 0 { raw |= XButtons::Y; }
+            if b & BTN_DPAD_UP != 0 { buttons |= X360Button::DPAD_UP; }
+            if b & BTN_DPAD_DOWN != 0 { buttons |= X360Button::DPAD_DOWN; }
+            if b & BTN_DPAD_LEFT != 0 { buttons |= X360Button::DPAD_LEFT; }
+            if b & BTN_DPAD_RIGHT != 0 { buttons |= X360Button::DPAD_RIGHT; }
+            if b & BTN_START != 0 { buttons |= X360Button::START; }
+            if b & BTN_BACK != 0 { buttons |= X360Button::BACK; }
+            if b & BTN_LS != 0 { buttons |= X360Button::LEFT_THUMB; }
+            if b & BTN_RS != 0 { buttons |= X360Button::RIGHT_THUMB; }
+            if b & BTN_LB != 0 { buttons |= X360Button::LEFT_SHOULDER; }
+            if b & BTN_RB != 0 { buttons |= X360Button::RIGHT_SHOULDER; }
+            if b & BTN_GUIDE != 0 { buttons |= X360Button::GUIDE; }
+            if b & BTN_A != 0 { buttons |= X360Button::A; }
+            if b & BTN_B != 0 { buttons |= X360Button::B; }
+            if b & BTN_X != 0 { buttons |= X360Button::X; }
+            if b & BTN_Y != 0 { buttons |= X360Button::Y; }
 
-            let gamepad = XGamepad {
-                buttons: XButtons { raw },
+            let report = X360Report {
+                buttons,
                 left_trigger: s.lt,
                 right_trigger: s.rt,
                 thumb_lx: s.lx,
@@ -208,14 +301,24 @@ mod backend {
             };
 
             self.target
-                .update(&gamepad)
-                .map_err(|e| PadError(format!("ViGEmBus update failed: {e:?}")))
+                .update(&report)
+                .map_err(|e| PadError(format!("ViGEmBus update failed: {e}")))
         }
-    }
 
-    impl Drop for VirtualPad {
-        fn drop(&mut self) {
-            let _ = self.target.unplug();
+        pub fn poll_rumble(&mut self) -> Option<RumbleState> {
+            let rx = self.notifications.as_ref()?;
+            let mut latest = None;
+            while let Ok(n) = rx.try_recv() {
+                let rumble = RumbleState {
+                    large: n.large_motor,
+                    small: n.small_motor,
+                };
+                if rumble != self.last_rumble {
+                    self.last_rumble = rumble;
+                    latest = Some(rumble);
+                }
+            }
+            latest
         }
     }
 }

@@ -1,5 +1,6 @@
 use crate::log::{log_info, log_verbose};
 use crate::protocol::*;
+use gilrs::ff::{BaseEffect, BaseEffectType, Effect, EffectBuilder, Repeat, Replay, Ticks};
 use gilrs::{Axis, Button, Event, EventType, Gamepad, GamepadId, Gilrs};
 use std::collections::{HashMap, HashSet};
 use std::io;
@@ -11,6 +12,7 @@ use std::time::{Duration, Instant};
 
 const KEEPALIVE_INTERVAL: Duration = Duration::from_millis(40);
 const DISCOVERY_WINDOW: Duration = Duration::from_millis(600);
+const RUMBLE_SAFETY_DURATION_MS: u32 = 2500;
 
 #[derive(Debug, Clone)]
 pub struct DiscoveredServer {
@@ -23,6 +25,7 @@ struct TrackedPad {
     seq: u16,
     last_state: GamepadState,
     last_sent: Instant,
+    rumble_effect: Option<Effect>,
 }
 
 pub fn discover_servers(port: u16) -> io::Result<Vec<DiscoveredServer>> {
@@ -142,6 +145,55 @@ fn read_gamepad_state(gamepad: &Gamepad<'_>) -> GamepadState {
     }
 }
 
+fn apply_rumble(gilrs: &mut Gilrs, gid: GamepadId, pad: &mut TrackedPad, rumble: RumbleState) {
+    if let Some(prev) = pad.rumble_effect.take() {
+        let _ = prev.stop();
+    }
+
+    if rumble.large == 0 && rumble.small == 0 {
+        return;
+    }
+
+    if !gilrs.gamepad(gid).is_ff_supported() {
+        return;
+    }
+
+    let duration = Ticks::from_ms(RUMBLE_SAFETY_DURATION_MS);
+    let mut builder = EffectBuilder::new();
+    builder.gamepads(&[gid]).repeat(Repeat::For(duration));
+
+    if rumble.large > 0 {
+        builder.add_effect(BaseEffect {
+            kind: BaseEffectType::Strong {
+                magnitude: u16::from(rumble.large) * 257,
+            },
+            scheduling: Replay {
+                play_for: duration,
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+    }
+
+    if rumble.small > 0 {
+        builder.add_effect(BaseEffect {
+            kind: BaseEffectType::Weak {
+                magnitude: u16::from(rumble.small) * 257,
+            },
+            scheduling: Replay {
+                play_for: duration,
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+    }
+
+    if let Ok(effect) = builder.finish(gilrs) {
+        let _ = effect.play();
+        pad.rumble_effect = Some(effect);
+    }
+}
+
 pub fn run_client(
     server_addr: SocketAddr,
     running: Arc<AtomicBool>,
@@ -150,6 +202,7 @@ pub fn run_client(
     let mut gilrs = Gilrs::new().map_err(|e| format!("Failed to initialize gamepad input (gilrs): {e}"))?;
     let socket = UdpSocket::bind("0.0.0.0:0")?;
     socket.connect(server_addr)?;
+    socket.set_nonblocking(true)?;
 
     log_info(&format!("[CLIENT] Streaming gamepads to {server_addr}"));
     log_info("[CLIENT] Keys: [V] toggle verbose logs | [Q] quit");
@@ -163,8 +216,9 @@ pub fn run_client(
             let pkt = Packet::encode_state(net_id, 1, state);
             let _ = socket.send(&pkt);
             log_info(&format!(
-                "[+] Local pad #{net_id} detected: \"{}\"",
-                gamepad.name()
+                "[+] Local pad #{net_id} detected: \"{}\" (rumble: {})",
+                gamepad.name(),
+                if gamepad.is_ff_supported() { "yes" } else { "no" }
             ));
             tracked.insert(
                 gid,
@@ -173,6 +227,7 @@ pub fn run_client(
                     seq: 1,
                     last_state: state,
                     last_sent: Instant::now(),
+                    rumble_effect: None,
                 },
             );
         }
@@ -181,6 +236,8 @@ pub fn run_client(
     if tracked.is_empty() {
         log_info("[CLIENT] No controllers plugged in yet. Waiting for USB/Bluetooth gamepads...");
     }
+
+    let mut rx_buf = [0u8; 64];
 
     while running.load(Ordering::Relaxed) {
         let mut dirty_ids: HashSet<GamepadId> = HashSet::new();
@@ -196,8 +253,9 @@ pub fn run_client(
                             let pkt = Packet::encode_state(net_id, 1, state);
                             let _ = socket.send(&pkt);
                             log_info(&format!(
-                                "[+] Local pad #{net_id} connected: \"{}\"",
-                                gamepad.name()
+                                "[+] Local pad #{net_id} connected: \"{}\" (rumble: {})",
+                                gamepad.name(),
+                                if gamepad.is_ff_supported() { "yes" } else { "no" }
                             ));
                             tracked.insert(
                                 id,
@@ -206,6 +264,7 @@ pub fn run_client(
                                     seq: 1,
                                     last_state: state,
                                     last_sent: Instant::now(),
+                                    rumble_effect: None,
                                 },
                             );
                         }
@@ -222,6 +281,32 @@ pub fn run_client(
                 _ => {
                     dirty_ids.insert(id);
                 }
+            }
+        }
+
+        // Drain any incoming rumble packets from the server
+        loop {
+            match socket.recv(&mut rx_buf) {
+                Ok(len) => {
+                    if let Some(Packet::Rumble {
+                        controller_id,
+                        rumble,
+                    }) = Packet::decode(&rx_buf[..len])
+                    {
+                        if let Some((&gid, pad)) = tracked.iter_mut().find(|(_, p)| p.net_id == controller_id) {
+                            apply_rumble(&mut gilrs, gid, pad, rumble);
+                            log_verbose(
+                                &verbose,
+                                &format!(
+                                    "[RUMBLE RX] pad#{controller_id} large={} small={}",
+                                    rumble.large, rumble.small
+                                ),
+                            );
+                        }
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                Err(_) => break,
             }
         }
 
@@ -275,8 +360,11 @@ pub fn run_client(
         thread::sleep(Duration::from_millis(1));
     }
 
-    // Cleanly unplug all remote virtual controllers on exit
-    for pad in tracked.values() {
+    // Stop any active rumble and cleanly unplug all remote virtual controllers on exit
+    for pad in tracked.values_mut() {
+        if let Some(effect) = pad.rumble_effect.take() {
+            let _ = effect.stop();
+        }
         let pkt = Packet::encode_disconnect(pad.net_id);
         let _ = socket.send(&pkt);
         let _ = socket.send(&pkt);

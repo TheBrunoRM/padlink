@@ -24,7 +24,7 @@ pub fn run_server(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let bus = VirtualPadBus::connect()?;
     let socket = UdpSocket::bind(("0.0.0.0", port))?;
-    socket.set_read_timeout(Some(Duration::from_millis(20)))?;
+    socket.set_read_timeout(Some(Duration::from_millis(5)))?;
 
     let host_name = hostname::get()
         .ok()
@@ -118,13 +118,32 @@ pub fn run_server(
                                 ));
                             }
                         }
-                        Packet::Offer { .. } => {}
+                        Packet::Offer { .. } | Packet::Rumble { .. } => {}
                     }
                 }
             }
             Err(e) if e.kind() == io::ErrorKind::WouldBlock || e.kind() == io::ErrorKind::TimedOut => {}
             Err(e) => {
                 log_info(&format!("[WARN] UDP recv error: {e}"));
+            }
+        }
+
+        // Forward any host rumble / force-feedback updates back to the owning client
+        for (&(client_addr, controller_id), active) in pads.iter_mut() {
+            if let Some(rumble) = active.pad.poll_rumble() {
+                let pkt = Packet::encode_rumble(controller_id, rumble);
+                let _ = socket.send_to(&pkt, client_addr);
+                // Double-send rumble-off packets so motors never get stuck if UDP drops a packet
+                if rumble.large == 0 && rumble.small == 0 {
+                    let _ = socket.send_to(&pkt, client_addr);
+                }
+                log_verbose(
+                    &verbose,
+                    &format!(
+                        "[RUMBLE TX] -> {client_addr} pad#{controller_id} large={} small={}",
+                        rumble.large, rumble.small
+                    ),
+                );
             }
         }
 
