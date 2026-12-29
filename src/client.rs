@@ -1,17 +1,22 @@
 use crate::log::{log_info, log_verbose};
 use crate::protocol::*;
+use gilrs::ev::AxisOrBtn;
+use gilrs::ev::filter::{Filter, axis_dpad_to_button};
 use gilrs::ff::{BaseEffect, BaseEffectType, Effect, EffectBuilder, Repeat, Replay, Ticks};
-use gilrs::{Axis, Button, Event, EventType, Gamepad, GamepadId, Gilrs};
+use gilrs::{Axis, Button, Event, EventType, Gamepad, GamepadId, Gilrs, GilrsBuilder};
+use if_addrs::IfAddr;
 use std::collections::{HashMap, HashSet};
 use std::io;
-use std::net::{SocketAddr, UdpSocket};
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
 const KEEPALIVE_INTERVAL: Duration = Duration::from_millis(40);
-const DISCOVERY_WINDOW: Duration = Duration::from_millis(600);
+const DISCOVERY_WINDOW: Duration = Duration::from_millis(1000);
+const DISCOVERY_SEND_INTERVAL: Duration = Duration::from_millis(250);
+const EVENT_WAIT_TIMEOUT: Duration = Duration::from_millis(5);
 const RUMBLE_SAFETY_DURATION_MS: u32 = 2500;
 
 #[derive(Debug, Clone)]
@@ -25,7 +30,43 @@ struct TrackedPad {
     seq: u16,
     last_state: GamepadState,
     last_sent: Instant,
+    last_rumble: RumbleState,
     rumble_effect: Option<Effect>,
+}
+
+/// Returns `255.255.255.255:port` plus directed subnet broadcast addresses for all active
+/// non-loopback IPv4 interfaces. On Windows machines with multiple adapters (Wi-Fi, Ethernet,
+/// WSL2, Docker, VPNs), limited broadcast (`255.255.255.255`) only leaves the single lowest-metric
+/// interface, so directed subnet broadcasts ensure LAN servers are still discovered.
+fn broadcast_targets(port: u16) -> Vec<SocketAddr> {
+    let mut targets = HashSet::new();
+    targets.insert(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::BROADCAST, port)));
+
+    if let Ok(ifaces) = if_addrs::get_if_addrs() {
+        for iface in ifaces {
+            if !iface.is_oper_up() || iface.is_loopback() || iface.is_link_local() {
+                continue;
+            }
+            if let IfAddr::V4(v4) = iface.addr {
+                let bcast = v4.broadcast.or_else(|| {
+                    let mask = u32::from(v4.netmask);
+                    if mask == u32::MAX || mask == 0 {
+                        None
+                    } else {
+                        Some(Ipv4Addr::from(u32::from(v4.ip) | !mask))
+                    }
+                });
+                if let Some(ip) = bcast
+                    && !ip.is_unspecified()
+                    && !ip.is_loopback()
+                {
+                    targets.insert(SocketAddr::V4(SocketAddrV4::new(ip, port)));
+                }
+            }
+        }
+    }
+
+    targets.into_iter().collect()
 }
 
 pub fn discover_servers(port: u16) -> io::Result<Vec<DiscoveredServer>> {
@@ -33,33 +74,41 @@ pub fn discover_servers(port: u16) -> io::Result<Vec<DiscoveredServer>> {
     socket.set_broadcast(true)?;
     socket.set_read_timeout(Some(Duration::from_millis(100)))?;
 
-    let broadcast_addr: SocketAddr = format!("255.255.255.255:{port}").parse().unwrap();
+    let targets = broadcast_targets(port);
     let discover_pkt = Packet::encode_discover();
 
     let mut seen = HashSet::new();
     let mut found = Vec::new();
     let start = Instant::now();
-    let mut last_send = Instant::now() - Duration::from_secs(1);
+    let mut last_send = Instant::now() - DISCOVERY_SEND_INTERVAL;
     let mut buf = [0u8; 128];
 
     while start.elapsed() < DISCOVERY_WINDOW {
-        if last_send.elapsed() >= Duration::from_millis(200) {
-            let _ = socket.send_to(&discover_pkt, broadcast_addr);
+        if last_send.elapsed() >= DISCOVERY_SEND_INTERVAL {
+            for &addr in &targets {
+                let _ = socket.send_to(&discover_pkt, addr);
+            }
             last_send = Instant::now();
         }
 
         match socket.recv_from(&mut buf) {
             Ok((len, src)) => {
-                if let Some(Packet::Offer { hostname }) = Packet::decode(&buf[..len]) {
-                    if seen.insert(src) {
-                        found.push(DiscoveredServer {
-                            addr: src,
-                            hostname,
-                        });
-                    }
+                if let Some(Packet::Offer { hostname }) = Packet::decode(&buf[..len])
+                    && seen.insert(src)
+                {
+                    found.push(DiscoveredServer {
+                        addr: src,
+                        hostname,
+                    });
                 }
             }
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock || e.kind() == io::ErrorKind::TimedOut => {}
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock
+                        | io::ErrorKind::TimedOut
+                        | io::ErrorKind::ConnectionReset
+                ) => {}
             Err(_) => {}
         }
     }
@@ -82,73 +131,105 @@ fn f32_to_i16(val: f32) -> i16 {
     }
 }
 
-#[inline]
-fn trigger_to_u8(gamepad: &Gamepad<'_>, button: Button, axis: Axis) -> u8 {
-    let btn_val = gamepad
-        .button_data(button)
-        .map(|d| d.value())
-        .unwrap_or(0.0);
-    let axis_val = gamepad.value(axis);
-    let raw = if btn_val > 0.0 {
-        btn_val
-    } else if axis_val > 0.0 {
-        axis_val
-    } else {
-        0.0
-    };
-    (raw.clamp(0.0, 1.0) * 255.0).round() as u8
-}
-
+/// Reads the full gamepad state using forward `EvCode -> AxisOrBtn` lookups on the cached state.
+///
+/// Forward lookup avoids a `gilrs` bug on the Windows XInput backend where `Mapping::default`
+/// maps both `BTN_LT2` and `AXIS_LT2` to `Button::LeftTrigger2`, causing reverse lookup
+/// (`gamepad.button_data(Button::LeftTrigger2)`) to pick the unused `BTN_LT2` code depending on
+/// hash order and drop analog triggers.
 fn read_gamepad_state(gamepad: &Gamepad<'_>) -> GamepadState {
     let mut buttons: u16 = 0;
+    let mut lt_f: f32 = 0.0;
+    let mut rt_f: f32 = 0.0;
+    let mut lx_f: f32 = 0.0;
+    let mut ly_f: f32 = 0.0;
+    let mut rx_f: f32 = 0.0;
+    let mut ry_f: f32 = 0.0;
+    let mut dpad_x: f32 = 0.0;
+    let mut dpad_y: f32 = 0.0;
 
-    if gamepad.is_pressed(Button::South) { buttons |= BTN_A; }
-    if gamepad.is_pressed(Button::East) { buttons |= BTN_B; }
-    if gamepad.is_pressed(Button::West) { buttons |= BTN_X; }
-    if gamepad.is_pressed(Button::North) { buttons |= BTN_Y; }
-    if gamepad.is_pressed(Button::LeftTrigger) { buttons |= BTN_LB; }
-    if gamepad.is_pressed(Button::RightTrigger) { buttons |= BTN_RB; }
-    if gamepad.is_pressed(Button::Select) { buttons |= BTN_BACK; }
-    if gamepad.is_pressed(Button::Start) { buttons |= BTN_START; }
-    if gamepad.is_pressed(Button::Mode) { buttons |= BTN_GUIDE; }
-    if gamepad.is_pressed(Button::LeftThumb) { buttons |= BTN_LS; }
-    if gamepad.is_pressed(Button::RightThumb) { buttons |= BTN_RS; }
+    for (code, data) in gamepad.state().buttons() {
+        if let Some(AxisOrBtn::Btn(btn)) = gamepad.axis_or_btn_name(code) {
+            match btn {
+                Button::LeftTrigger2 => lt_f = lt_f.max(data.value()),
+                Button::RightTrigger2 => rt_f = rt_f.max(data.value()),
+                _ if data.is_pressed() => match btn {
+                    Button::South => buttons |= BTN_A,
+                    Button::East => buttons |= BTN_B,
+                    Button::West => buttons |= BTN_X,
+                    Button::North => buttons |= BTN_Y,
+                    Button::LeftTrigger => buttons |= BTN_LB,
+                    Button::RightTrigger => buttons |= BTN_RB,
+                    Button::Select => buttons |= BTN_BACK,
+                    Button::Start => buttons |= BTN_START,
+                    Button::Mode => buttons |= BTN_GUIDE,
+                    Button::LeftThumb => buttons |= BTN_LS,
+                    Button::RightThumb => buttons |= BTN_RS,
+                    Button::DPadUp => buttons |= BTN_DPAD_UP,
+                    Button::DPadDown => buttons |= BTN_DPAD_DOWN,
+                    Button::DPadLeft => buttons |= BTN_DPAD_LEFT,
+                    Button::DPadRight => buttons |= BTN_DPAD_RIGHT,
+                    _ => {}
+                },
+                _ => {}
+            }
+        }
+    }
+
+    // Also query D-Pad buttons via `is_pressed` so synthetic codes inserted by `axis_dpad_to_button`
+    // on DirectInput controllers without explicit D-Pad button mappings are still picked up.
     if gamepad.is_pressed(Button::DPadUp) { buttons |= BTN_DPAD_UP; }
     if gamepad.is_pressed(Button::DPadDown) { buttons |= BTN_DPAD_DOWN; }
     if gamepad.is_pressed(Button::DPadLeft) { buttons |= BTN_DPAD_LEFT; }
     if gamepad.is_pressed(Button::DPadRight) { buttons |= BTN_DPAD_RIGHT; }
 
-    // Fallback: some generic DirectInput pads expose D-Pad as axes instead of buttons
-    let dpad_x = gamepad.value(Axis::DPadX);
-    let dpad_y = gamepad.value(Axis::DPadY);
+    for (code, data) in gamepad.state().axes() {
+        if let Some(AxisOrBtn::Axis(axis)) = gamepad.axis_or_btn_name(code) {
+            let v = data.value();
+            match axis {
+                Axis::LeftStickX => lx_f = v,
+                Axis::LeftStickY => ly_f = v,
+                Axis::RightStickX => rx_f = v,
+                Axis::RightStickY => ry_f = v,
+                Axis::LeftZ => lt_f = lt_f.max(v),
+                Axis::RightZ => rt_f = rt_f.max(v),
+                Axis::DPadX => dpad_x = v,
+                Axis::DPadY => dpad_y = v,
+                _ => {}
+            }
+        }
+    }
+
     if dpad_x < -0.5 { buttons |= BTN_DPAD_LEFT; }
     if dpad_x > 0.5 { buttons |= BTN_DPAD_RIGHT; }
     if dpad_y > 0.5 { buttons |= BTN_DPAD_UP; }
     if dpad_y < -0.5 { buttons |= BTN_DPAD_DOWN; }
 
-    let lt = trigger_to_u8(gamepad, Button::LeftTrigger2, Axis::LeftZ);
-    let rt = trigger_to_u8(gamepad, Button::RightTrigger2, Axis::RightZ);
-
-    let lx = f32_to_i16(gamepad.value(Axis::LeftStickX));
-    let ly = f32_to_i16(gamepad.value(Axis::LeftStickY));
-    let rx = f32_to_i16(gamepad.value(Axis::RightStickX));
-    let ry = f32_to_i16(gamepad.value(Axis::RightStickY));
-
     GamepadState {
         buttons,
-        lt,
-        rt,
-        lx,
-        ly,
-        rx,
-        ry,
+        lt: (lt_f.clamp(0.0, 1.0) * 255.0).round() as u8,
+        rt: (rt_f.clamp(0.0, 1.0) * 255.0).round() as u8,
+        lx: f32_to_i16(lx_f),
+        ly: f32_to_i16(ly_f),
+        rx: f32_to_i16(rx_f),
+        ry: f32_to_i16(ry_f),
     }
 }
 
 fn apply_rumble(gilrs: &mut Gilrs, gid: GamepadId, pad: &mut TrackedPad, rumble: RumbleState) {
+    // Keepalive refresh for an unchanged non-zero rumble: reset its play timer in place with zero gap.
+    if rumble == pad.last_rumble
+        && (rumble.large > 0 || rumble.small > 0)
+        && let Some(ref effect) = pad.rumble_effect
+    {
+        let _ = effect.play();
+        return;
+    }
+
     if let Some(prev) = pad.rumble_effect.take() {
         let _ = prev.stop();
     }
+    pad.last_rumble = rumble;
 
     if rumble.large == 0 && rumble.small == 0 {
         return;
@@ -194,12 +275,32 @@ fn apply_rumble(gilrs: &mut Gilrs, gid: GamepadId, pad: &mut TrackedPad, rumble:
     }
 }
 
+fn next_event_filtered(gilrs: &mut Gilrs, blocking_timeout: Option<Duration>) -> Option<Event> {
+    let raw = match blocking_timeout {
+        Some(timeout) => gilrs.next_event_blocking(Some(timeout)),
+        None => gilrs.next_event(),
+    };
+    let ev = raw.filter_ev(&axis_dpad_to_button, gilrs)?;
+    if ev.is_dropped() {
+        return None;
+    }
+    gilrs.update(&ev);
+    Some(ev)
+}
+
 pub fn run_client(
     server_addr: SocketAddr,
     running: Arc<AtomicBool>,
     verbose: Arc<AtomicBool>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let mut gilrs = Gilrs::new().map_err(|e| format!("Failed to initialize gamepad input (gilrs): {e}"))?;
+    // Disable gilrs's default deadzone (~25% on XInput sticks) and jitter filters so raw analog
+    // inputs reach the host PC untouched; we keep only `axis_dpad_to_button`.
+    let mut gilrs = GilrsBuilder::new()
+        .with_default_filters(false)
+        .set_update_state(false)
+        .build()
+        .map_err(|e| format!("Failed to initialize gamepad input (gilrs): {e}"))?;
+
     let socket = UdpSocket::bind("0.0.0.0:0")?;
     socket.connect(server_addr)?;
     socket.set_nonblocking(true)?;
@@ -208,12 +309,15 @@ pub fn run_client(
     log_info("[CLIENT] Keys: [V] toggle verbose logs | [Q] quit");
 
     let mut tracked: HashMap<GamepadId, TrackedPad> = HashMap::new();
+    let mut last_seq_by_net_id = [0u16; 256];
 
     // Register already connected controllers
     for (gid, gamepad) in gilrs.gamepads() {
         if let Some(net_id) = next_free_net_id(&tracked) {
             let state = read_gamepad_state(&gamepad);
-            let pkt = Packet::encode_state(net_id, 1, state);
+            let seq = last_seq_by_net_id[usize::from(net_id)].wrapping_add(1);
+            last_seq_by_net_id[usize::from(net_id)] = seq;
+            let pkt = Packet::encode_state(net_id, seq, state);
             let _ = socket.send(&pkt);
             log_info(&format!(
                 "[+] Local pad #{net_id} detected: \"{}\" (rumble: {})",
@@ -224,9 +328,10 @@ pub fn run_client(
                 gid,
                 TrackedPad {
                     net_id,
-                    seq: 1,
+                    seq,
                     last_state: state,
                     last_sent: Instant::now(),
+                    last_rumble: RumbleState::default(),
                     rumble_effect: None,
                 },
             );
@@ -242,36 +347,44 @@ pub fn run_client(
     while running.load(Ordering::Relaxed) {
         let mut dirty_ids: HashSet<GamepadId> = HashSet::new();
 
-        // Drain all pending input events immediately (event-driven)
-        while let Some(Event { id, event, .. }) = gilrs.next_event() {
+        // Block briefly waiting for the first input event (wakes instantly on event arrival,
+        // avoiding Windows' 15.6 ms thread::sleep granularity), then drain all queued events.
+        let mut next_ev = next_event_filtered(&mut gilrs, Some(EVENT_WAIT_TIMEOUT));
+        while let Some(Event { id, event, .. }) = next_ev {
             match event {
                 EventType::Connected => {
-                    if !tracked.contains_key(&id) {
-                        if let Some(net_id) = next_free_net_id(&tracked) {
-                            let gamepad = gilrs.gamepad(id);
-                            let state = read_gamepad_state(&gamepad);
-                            let pkt = Packet::encode_state(net_id, 1, state);
-                            let _ = socket.send(&pkt);
-                            log_info(&format!(
-                                "[+] Local pad #{net_id} connected: \"{}\" (rumble: {})",
-                                gamepad.name(),
-                                if gamepad.is_ff_supported() { "yes" } else { "no" }
-                            ));
-                            tracked.insert(
-                                id,
-                                TrackedPad {
-                                    net_id,
-                                    seq: 1,
-                                    last_state: state,
-                                    last_sent: Instant::now(),
-                                    rumble_effect: None,
-                                },
-                            );
-                        }
+                    if !tracked.contains_key(&id)
+                        && let Some(net_id) = next_free_net_id(&tracked)
+                    {
+                        let gamepad = gilrs.gamepad(id);
+                        let state = read_gamepad_state(&gamepad);
+                        let seq = last_seq_by_net_id[usize::from(net_id)].wrapping_add(1);
+                        last_seq_by_net_id[usize::from(net_id)] = seq;
+                        let pkt = Packet::encode_state(net_id, seq, state);
+                        let _ = socket.send(&pkt);
+                        log_info(&format!(
+                            "[+] Local pad #{net_id} connected: \"{}\" (rumble: {})",
+                            gamepad.name(),
+                            if gamepad.is_ff_supported() { "yes" } else { "no" }
+                        ));
+                        tracked.insert(
+                            id,
+                            TrackedPad {
+                                net_id,
+                                seq,
+                                last_state: state,
+                                last_sent: Instant::now(),
+                                last_rumble: RumbleState::default(),
+                                rumble_effect: None,
+                            },
+                        );
                     }
                 }
                 EventType::Disconnected => {
-                    if let Some(pad) = tracked.remove(&id) {
+                    if let Some(mut pad) = tracked.remove(&id) {
+                        if let Some(effect) = pad.rumble_effect.take() {
+                            let _ = effect.stop();
+                        }
                         let pkt = Packet::encode_disconnect(pad.net_id);
                         let _ = socket.send(&pkt);
                         let _ = socket.send(&pkt);
@@ -282,6 +395,7 @@ pub fn run_client(
                     dirty_ids.insert(id);
                 }
             }
+            next_ev = next_event_filtered(&mut gilrs, None);
         }
 
         // Drain any incoming rumble packets from the server
@@ -292,9 +406,12 @@ pub fn run_client(
                         controller_id,
                         rumble,
                     }) = Packet::decode(&rx_buf[..len])
+                        && let Some((&gid, pad)) =
+                            tracked.iter_mut().find(|(_, p)| p.net_id == controller_id)
                     {
-                        if let Some((&gid, pad)) = tracked.iter_mut().find(|(_, p)| p.net_id == controller_id) {
-                            apply_rumble(&mut gilrs, gid, pad, rumble);
+                        let changed = rumble != pad.last_rumble;
+                        apply_rumble(&mut gilrs, gid, pad, rumble);
+                        if changed {
                             log_verbose(
                                 &verbose,
                                 &format!(
@@ -327,6 +444,7 @@ pub fn run_client(
             if state_changed || needs_keepalive {
                 let buttons_changed = new_state.buttons != pad.last_state.buttons;
                 pad.seq = pad.seq.wrapping_add(1);
+                last_seq_by_net_id[usize::from(pad.net_id)] = pad.seq;
                 let pkt = Packet::encode_state(pad.net_id, pad.seq, new_state);
                 let _ = socket.send(&pkt);
                 // Redundant instant send on button edges so a dropped UDP packet never leaves a button stuck
@@ -356,18 +474,22 @@ pub fn run_client(
                 }
             }
         }
-
-        thread::sleep(Duration::from_millis(1));
     }
 
     // Stop any active rumble and cleanly unplug all remote virtual controllers on exit
+    let mut had_rumble = false;
     for pad in tracked.values_mut() {
         if let Some(effect) = pad.rumble_effect.take() {
             let _ = effect.stop();
+            had_rumble = true;
         }
         let pkt = Packet::encode_disconnect(pad.net_id);
         let _ = socket.send(&pkt);
         let _ = socket.send(&pkt);
+    }
+    // Give gilrs's 50 ms FF background thread one tick to send motor-off (0, 0) to XInput hardware
+    if had_rumble {
+        thread::sleep(Duration::from_millis(60));
     }
     log_info("[CLIENT] Stopped.");
     Ok(())
