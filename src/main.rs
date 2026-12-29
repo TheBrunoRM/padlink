@@ -10,7 +10,7 @@ use crossterm::terminal::{disable_raw_mode, enable_raw_mode};
 use log::log_info;
 use protocol::DEFAULT_PORT;
 use std::io::{self, Write};
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
@@ -31,7 +31,7 @@ struct Cli {
     #[arg(short = 'c', long = "client", conflicts_with = "server")]
     client: bool,
 
-    /// Target server IP address in client mode (skips LAN auto-discovery)
+    /// Target server IP address or hostname in client mode (skips LAN auto-discovery)
     #[arg(short = 'H', long = "host")]
     host: Option<String>,
 
@@ -66,12 +66,11 @@ impl Drop for RawModeGuard {
 }
 
 fn read_single_key() -> io::Result<Option<(KeyCode, KeyModifiers)>> {
-    if event::poll(Duration::from_millis(50))? {
-        if let KeyEventWrapper::Key(k) = event::read()? {
-            if k.kind == KeyEventKind::Press {
-                return Ok(Some((k.code, k.modifiers)));
-            }
-        }
+    if event::poll(Duration::from_millis(50))?
+        && let KeyEventWrapper::Key(k) = event::read()?
+        && k.kind == KeyEventKind::Press
+    {
+        return Ok(Some((k.code, k.modifiers)));
     }
     Ok(None)
 }
@@ -79,6 +78,39 @@ fn read_single_key() -> io::Result<Option<(KeyCode, KeyModifiers)>> {
 fn is_ctrl_c(code: KeyCode, mods: KeyModifiers) -> bool {
     matches!(code, KeyCode::Char('c') | KeyCode::Char('C'))
         && mods.contains(KeyModifiers::CONTROL)
+}
+
+fn wait_for_exit_key() {
+    log_info("Press any key to exit...");
+    if let Ok(_guard) = RawModeGuard::enter() {
+        while matches!(read_single_key(), Ok(None)) {}
+    }
+}
+
+fn parse_host_addr(host: &str, default_port: u16) -> io::Result<SocketAddr> {
+    let trimmed = host.trim();
+    if let Ok(addr) = trimmed.parse::<SocketAddr>() {
+        return Ok(addr);
+    }
+    if let Ok(ip) = trimmed.parse::<IpAddr>() {
+        return Ok(SocketAddr::new(ip, default_port));
+    }
+    let resolved: Vec<SocketAddr> = if trimmed.contains(':') {
+        trimmed.to_socket_addrs()?.collect()
+    } else {
+        (trimmed, default_port).to_socket_addrs()?.collect()
+    };
+    resolved
+        .iter()
+        .copied()
+        .find(SocketAddr::is_ipv4)
+        .or_else(|| resolved.into_iter().next())
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("Could not resolve host \"{trimmed}\""),
+            )
+        })
 }
 
 fn prompt_mode() -> io::Result<Option<Mode>> {
@@ -102,7 +134,7 @@ fn prompt_mode() -> io::Result<Option<Mode>> {
 }
 
 fn prompt_manual_ip(port: u16) -> io::Result<Option<SocketAddr>> {
-    print!("Enter server IP (e.g. 192.168.1.50): ");
+    print!("Enter server IP or hostname (e.g. 192.168.1.50): ");
     io::stdout().flush()?;
     let mut input = String::new();
     io::stdin().read_line(&mut input)?;
@@ -110,25 +142,18 @@ fn prompt_manual_ip(port: u16) -> io::Result<Option<SocketAddr>> {
     if trimmed.is_empty() {
         return Ok(None);
     }
-    if let Ok(addr) = trimmed.parse::<SocketAddr>() {
-        return Ok(Some(addr));
+    match parse_host_addr(trimmed, port) {
+        Ok(addr) => Ok(Some(addr)),
+        Err(e) => {
+            println!("Invalid host \"{trimmed}\": {e}");
+            Ok(None)
+        }
     }
-    if let Ok(ip) = trimmed.parse::<IpAddr>() {
-        return Ok(Some(SocketAddr::new(ip, port)));
-    }
-    println!("Invalid IP address: {trimmed}");
-    Ok(None)
 }
 
 fn resolve_server(host: Option<String>, port: u16) -> io::Result<Option<SocketAddr>> {
     if let Some(h) = host {
-        if let Ok(addr) = h.parse::<SocketAddr>() {
-            return Ok(Some(addr));
-        }
-        let ip: IpAddr = h
-            .parse()
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("Invalid --host IP: {e}")))?;
-        return Ok(Some(SocketAddr::new(ip, port)));
+        return parse_host_addr(&h, port).map(Some);
     }
 
     loop {
@@ -203,23 +228,27 @@ fn resolve_server(host: Option<String>, port: u16) -> io::Result<Option<SocketAd
 fn spawn_key_listener(running: Arc<AtomicBool>, verbose: Arc<AtomicBool>) -> thread::JoinHandle<()> {
     thread::spawn(move || {
         while running.load(Ordering::Relaxed) {
-            if let Ok(Some((code, mods))) = read_single_key() {
-                if is_ctrl_c(code, mods) {
-                    running.store(false, Ordering::Relaxed);
-                    break;
-                }
-                match code {
-                    KeyCode::Char('v') | KeyCode::Char('V') => {
-                        let prev = verbose.fetch_xor(true, Ordering::Relaxed);
-                        let state_str = if !prev { "ON" } else { "OFF" };
-                        log_info(&format!("[LOG] Verbose mode: {state_str}"));
-                    }
-                    KeyCode::Char('q') | KeyCode::Char('Q') | KeyCode::Esc => {
+            match read_single_key() {
+                Ok(Some((code, mods))) => {
+                    if is_ctrl_c(code, mods) {
                         running.store(false, Ordering::Relaxed);
                         break;
                     }
-                    _ => {}
+                    match code {
+                        KeyCode::Char('v') | KeyCode::Char('V') => {
+                            let prev = verbose.fetch_xor(true, Ordering::Relaxed);
+                            let state_str = if !prev { "ON" } else { "OFF" };
+                            log_info(&format!("[LOG] Verbose mode: {state_str}"));
+                        }
+                        KeyCode::Char('q') | KeyCode::Char('Q') | KeyCode::Esc => {
+                            running.store(false, Ordering::Relaxed);
+                            break;
+                        }
+                        _ => {}
+                    }
                 }
+                Ok(None) => {}
+                Err(_) => break,
             }
         }
     })
@@ -227,6 +256,7 @@ fn spawn_key_listener(running: Arc<AtomicBool>, verbose: Arc<AtomicBool>) -> thr
 
 fn main() {
     let cli = Cli::parse();
+    let interactive = !cli.server && !cli.client;
 
     let mode = if cli.server {
         Mode::Server
@@ -248,20 +278,30 @@ fn main() {
 
     let result = match mode {
         Mode::Server => {
-            let _raw_guard = RawModeGuard::enter().ok();
-            let key_handle = spawn_key_listener(Arc::clone(&running), Arc::clone(&verbose));
+            let raw_guard = RawModeGuard::enter().ok();
+            let key_handle = raw_guard
+                .as_ref()
+                .map(|_| spawn_key_listener(Arc::clone(&running), Arc::clone(&verbose)));
             let res = server::run_server(cli.port, Arc::clone(&running), Arc::clone(&verbose));
             running.store(false, Ordering::Relaxed);
-            let _ = key_handle.join();
+            if let Some(handle) = key_handle {
+                let _ = handle.join();
+            }
+            drop(raw_guard);
             res
         }
         Mode::Client => match resolve_server(cli.host, cli.port) {
             Ok(Some(addr)) => {
-                let _raw_guard = RawModeGuard::enter().ok();
-                let key_handle = spawn_key_listener(Arc::clone(&running), Arc::clone(&verbose));
+                let raw_guard = RawModeGuard::enter().ok();
+                let key_handle = raw_guard
+                    .as_ref()
+                    .map(|_| spawn_key_listener(Arc::clone(&running), Arc::clone(&verbose)));
                 let res = client::run_client(addr, Arc::clone(&running), Arc::clone(&verbose));
                 running.store(false, Ordering::Relaxed);
-                let _ = key_handle.join();
+                if let Some(handle) = key_handle {
+                    let _ = handle.join();
+                }
+                drop(raw_guard);
                 res
             }
             Ok(None) => Ok(()),
@@ -271,6 +311,9 @@ fn main() {
 
     if let Err(e) = result {
         eprintln!("[ERROR] {e}");
+        if interactive {
+            wait_for_exit_key();
+        }
         std::process::exit(1);
     }
 }
