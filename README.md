@@ -9,6 +9,7 @@ Plug any number of USB/Bluetooth controllers (XInput or DirectInput) into a clie
 - **Single executable** for both Server and Client (interactive keypress selector or CLI flags).
 - **Zero-config LAN auto-discovery** via UDP broadcast (auto-connects if 1 server is found; interactive picker if multiple servers respond).
 - **Event-driven UDP protocol** with 20-byte fixed state snapshots, `u16` wraparound sequence numbers, instant button-change redundancy, and automatic keepalive/timeout cleanup.
+- **Bidirectional rumble (Force Feedback)** from host games back to client controllers (Linux `uinput` FF & Windows `ViGEmBus` notifications → `gilrs` FF).
 - **Live `[V]` verbose toggle** in the terminal to inspect packets/inputs on the fly without restarting.
 - **Cross-platform virtual gamepad backend:**
   - **Linux:** native kernel `uinput` (`evdev`).
