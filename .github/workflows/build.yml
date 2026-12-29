@@ -41,15 +41,20 @@ jobs:
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
 
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
 
+      - name: Run Clippy lints
+        run: cargo clippy --locked --all-targets -- -D warnings
+
       - name: Run unit tests
-        run: cargo test --locked || cargo test
+        run: cargo test --locked
 
       - name: Build release binary
-        run: cargo build --release
+        run: cargo build --locked --release
 
       - name: Stage release binary
         shell: bash
