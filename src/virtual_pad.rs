@@ -2,11 +2,31 @@ use crate::protocol::*;
 use std::fmt;
 
 #[derive(Debug)]
-pub struct PadError(pub String);
+pub struct PadError {
+    pub message: String,
+    pub transient: bool,
+}
+
+impl PadError {
+    pub fn new(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            transient: false,
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    pub fn transient(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            transient: true,
+        }
+    }
+}
 
 impl fmt::Display for PadError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}", self.0)
+        write!(f, "{}", self.message)
     }
 }
 
@@ -61,35 +81,35 @@ mod backend {
 
             let device = VirtualDeviceBuilder::new()
                 .map_err(|e| {
-                    PadError(format!(
+                    PadError::new(format!(
                         "Could not open /dev/uinput ({e}). Make sure your user has write access to /dev/uinput."
                     ))
                 })?
                 .name(label)
                 .input_id(InputId::new(BusType::BUS_USB, 0x045e, 0x028e, 0x0110))
                 .with_keys(&keys)
-                .map_err(|e| PadError(format!("uinput keys setup failed: {e}")))?
+                .map_err(|e| PadError::new(format!("uinput keys setup failed: {e}")))?
                 .with_ff(&ff)
-                .map_err(|e| PadError(format!("uinput ff setup failed: {e}")))?
+                .map_err(|e| PadError::new(format!("uinput ff setup failed: {e}")))?
                 .with_ff_effects_max(16)
                 .with_absolute_axis(&UinputAbsSetup::new(AbsoluteAxisType::ABS_X, stick_info))
-                .map_err(|e| PadError(format!("uinput ABS_X failed: {e}")))?
+                .map_err(|e| PadError::new(format!("uinput ABS_X failed: {e}")))?
                 .with_absolute_axis(&UinputAbsSetup::new(AbsoluteAxisType::ABS_Y, stick_info))
-                .map_err(|e| PadError(format!("uinput ABS_Y failed: {e}")))?
+                .map_err(|e| PadError::new(format!("uinput ABS_Y failed: {e}")))?
                 .with_absolute_axis(&UinputAbsSetup::new(AbsoluteAxisType::ABS_RX, stick_info))
-                .map_err(|e| PadError(format!("uinput ABS_RX failed: {e}")))?
+                .map_err(|e| PadError::new(format!("uinput ABS_RX failed: {e}")))?
                 .with_absolute_axis(&UinputAbsSetup::new(AbsoluteAxisType::ABS_RY, stick_info))
-                .map_err(|e| PadError(format!("uinput ABS_RY failed: {e}")))?
+                .map_err(|e| PadError::new(format!("uinput ABS_RY failed: {e}")))?
                 .with_absolute_axis(&UinputAbsSetup::new(AbsoluteAxisType::ABS_Z, trigger_info))
-                .map_err(|e| PadError(format!("uinput ABS_Z failed: {e}")))?
+                .map_err(|e| PadError::new(format!("uinput ABS_Z failed: {e}")))?
                 .with_absolute_axis(&UinputAbsSetup::new(AbsoluteAxisType::ABS_RZ, trigger_info))
-                .map_err(|e| PadError(format!("uinput ABS_RZ failed: {e}")))?
+                .map_err(|e| PadError::new(format!("uinput ABS_RZ failed: {e}")))?
                 .with_absolute_axis(&UinputAbsSetup::new(AbsoluteAxisType::ABS_HAT0X, hat_info))
-                .map_err(|e| PadError(format!("uinput ABS_HAT0X failed: {e}")))?
+                .map_err(|e| PadError::new(format!("uinput ABS_HAT0X failed: {e}")))?
                 .with_absolute_axis(&UinputAbsSetup::new(AbsoluteAxisType::ABS_HAT0Y, hat_info))
-                .map_err(|e| PadError(format!("uinput ABS_HAT0Y failed: {e}")))?
+                .map_err(|e| PadError::new(format!("uinput ABS_HAT0Y failed: {e}")))?
                 .build()
-                .map_err(|e| PadError(format!("uinput build failed: {e}")))?;
+                .map_err(|e| PadError::new(format!("uinput build failed: {e}")))?;
 
             // Set non-blocking so we can poll force-feedback events without blocking the UDP loop.
             let fd = device.as_raw_fd();
@@ -158,7 +178,7 @@ mod backend {
 
             self.device
                 .emit(&events)
-                .map_err(|e| PadError(format!("uinput emit failed: {e}")))
+                .map_err(|e| PadError::new(format!("uinput emit failed: {e}")))
         }
 
         /// Polls non-blocking kernel force-feedback events and returns the latest rumble update.
@@ -223,10 +243,13 @@ mod backend {
 #[cfg(target_os = "windows")]
 mod backend {
     use super::*;
+    use std::time::Duration;
     use vigem_rust::{
-        Client, ClientBuilder, NotificationReceiver, Ready, TargetHandle, X360Button,
+        BusError, Client, ClientError, NotificationReceiver, Ready, TargetHandle, X360Button,
         X360Notification, X360Report, Xbox360,
     };
+
+    const READY_WAIT_TIMEOUT: Duration = Duration::from_millis(500);
 
     pub struct VirtualPadBus {
         client: Client,
@@ -234,11 +257,11 @@ mod backend {
 
     impl VirtualPadBus {
         pub fn connect() -> Result<Self, PadError> {
-            let client = ClientBuilder::new()
+            let client = Client::builder()
                 .max_targets(64)
                 .connect()
                 .map_err(|e| {
-                    PadError(format!(
+                    PadError::new(format!(
                         "Could not connect to ViGEmBus ({e}). Make sure ViGEmBus driver is installed."
                     ))
                 })?;
@@ -246,13 +269,20 @@ mod backend {
         }
 
         pub fn create_pad(&self, _label: &str) -> Result<VirtualPad, PadError> {
-            let target = self
+            let pending = self
                 .client
                 .new_x360_target()
                 .plug()
-                .map_err(|e| PadError(format!("ViGEmBus plug failed: {e}")))?
-                .wait_for_ready()
-                .map_err(|e| PadError(format!("ViGEmBus wait_for_ready failed: {e}")))?;
+                .map_err(|e| PadError::new(format!("ViGEmBus plug failed: {e}")))?;
+
+            // Wait briefly for Windows to assign an XInput slot. Pads beyond the 4th XInput slot
+            // may never receive a user index and time out; fall back to assume_ready() so >4 pads
+            // still work and we never stall the UDP loop for long.
+            let target = match pending.wait_for_ready_timeout(READY_WAIT_TIMEOUT) {
+                Ok(ready) => ready,
+                Err(ClientError::ReadyTimeout { .. }) => pending.assume_ready(),
+                Err(e) => return Err(PadError::new(format!("ViGEmBus wait_for_ready failed: {e}"))),
+            };
 
             let notifications = target.register_notification().ok();
 
@@ -300,9 +330,12 @@ mod backend {
                 thumb_ry: s.ry,
             };
 
-            self.target
-                .update(&report)
-                .map_err(|e| PadError(format!("ViGEmBus update failed: {e}")))
+            self.target.update(&report).map_err(|e| match e {
+                ClientError::Bus(BusError::TargetNotReady { .. }) => {
+                    PadError::transient(format!("ViGEmBus target not ready yet: {e}"))
+                }
+                other => PadError::new(format!("ViGEmBus update failed: {other}")),
+            })
         }
 
         pub fn poll_rumble(&mut self) -> Option<RumbleState> {

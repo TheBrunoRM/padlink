@@ -8,8 +8,11 @@ license = "MIT"
 [dependencies]
 clap = { version = "4", features = ["derive"] }
 crossterm = "0.28"
-gilrs = "0.11"
+# Use XInput on Windows so client input works reliably in console windows and in the background
+# (WGI stops delivering gamepad events whenever the console window loses focus).
+gilrs = { version = "0.11", default-features = false, features = ["xinput"] }
 hostname = "0.4"
+if-addrs = "0.16"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 evdev = "0.12"
