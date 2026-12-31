@@ -1,0 +1,103 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 640" width="1280" height="640">
+  <defs>
+    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0B1120"/>
+      <stop offset="55%" stop-color="#0F172A"/>
+      <stop offset="100%" stop-color="#1E1B4B"/>
+    </linearGradient>
+    <radialGradient id="glow1" cx="20%" cy="28%" r="45%">
+      <stop offset="0%" stop-color="#38BDF8" stop-opacity="0.18"/>
+      <stop offset="100%" stop-color="#38BDF8" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="glow2" cx="85%" cy="75%" r="45%">
+      <stop offset="0%" stop-color="#818CF8" stop-opacity="0.22"/>
+      <stop offset="100%" stop-color="#818CF8" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="accent" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#38BDF8"/>
+      <stop offset="100%" stop-color="#818CF8"/>
+    </linearGradient>
+    <linearGradient id="padBody" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#F8FAFC"/>
+      <stop offset="100%" stop-color="#CBD5E1"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Background -->
+  <rect width="1280" height="640" fill="url(#bg)"/>
+  <rect width="1280" height="640" fill="url(#glow1)"/>
+  <rect width="1280" height="640" fill="url(#glow2)"/>
+
+  <!-- Subtle dot grid -->
+  <pattern id="grid" width="40" height="40" patternUnits="userSpaceOnUse">
+    <circle cx="2" cy="2" r="1.2" fill="#94A3B8" fill-opacity="0.11"/>
+  </pattern>
+  <rect width="1280" height="640" fill="url(#grid)"/>
+
+  <!-- Logo icon on left -->
+  <g transform="translate(88, 92) scale(0.35)">
+    <rect x="20" y="20" width="472" height="472" rx="112" fill="#0F172A" stroke="url(#accent)" stroke-width="10"/>
+    <path d="M 192 156 A 92 92 0 0 1 320 156" fill="none" stroke="url(#accent)" stroke-width="20" stroke-linecap="round"/>
+    <path d="M 148 118 A 148 148 0 0 1 364 118" fill="none" stroke="url(#accent)" stroke-width="16" stroke-linecap="round" stroke-opacity="0.7"/>
+    <path d="M 176 210 H 336 C 378 210 404 246 410 302 L 416 356 C 419 384 398 408 370 408 C 350 408 334 396 322 376 L 304 344 C 298 334 288 328 276 328 H 236 C 224 328 214 334 208 344 L 190 376 C 178 396 162 408 142 408 C 114 408 93 384 96 356 L 102 302 C 108 246 134 210 176 210 Z" fill="url(#padBody)"/>
+    <rect x="171" y="248" width="22" height="64" rx="6" fill="#0F172A"/>
+    <rect x="150" y="269" width="64" height="22" rx="6" fill="#0F172A"/>
+    <path d="M 244 252 L 260 268 L 244 284 M 260 252 L 276 268 L 260 284" fill="none" stroke="url(#accent)" stroke-width="10" stroke-linecap="round" stroke-linejoin="round"/>
+    <circle cx="330" cy="254" r="11" fill="#38BDF8"/>
+    <circle cx="356" cy="280" r="11" fill="#818CF8"/>
+    <circle cx="304" cy="280" r="11" fill="#0F172A"/>
+    <circle cx="330" cy="306" r="11" fill="#0F172A"/>
+  </g>
+
+  <!-- Title & subtitle -->
+  <text x="302" y="190" font-family="Inter, DejaVu Sans, system-ui, sans-serif" font-size="96" font-weight="800" fill="#F8FAFC" letter-spacing="-2">padwarp</text>
+  <text x="306" y="246" font-family="Inter, DejaVu Sans, system-ui, sans-serif" font-size="31" font-weight="500" fill="#CBD5E1">Zero-config UDP gamepad forwarder for LAN</text>
+
+  <!-- Flow diagram card -->
+  <rect x="92" y="328" width="1096" height="148" rx="24" fill="#0F172A" fill-opacity="0.72" stroke="#334155" stroke-width="2"/>
+
+  <!-- Box 1: Controllers -->
+  <rect x="132" y="358" width="232" height="88" rx="16" fill="#1E293B" stroke="#475569" stroke-width="1.5"/>
+  <text x="248" y="396" text-anchor="middle" font-family="Inter, DejaVu Sans, sans-serif" font-size="22" font-weight="700" fill="#F8FAFC">USB / BT Pads</text>
+  <text x="248" y="425" text-anchor="middle" font-family="Inter, DejaVu Sans, sans-serif" font-size="14" fill="#94A3B8">XInput · DualShock · Generic</text>
+
+  <!-- Arrow 1 -->
+  <line x1="376" y1="402" x2="424" y2="402" stroke="#64748B" stroke-width="3" stroke-linecap="round"/>
+  <polygon points="424,394 440,402 424,410" fill="#64748B"/>
+
+  <!-- Box 2: Client -->
+  <rect x="448" y="358" width="212" height="88" rx="16" fill="#1E293B" stroke="#38BDF8" stroke-width="2"/>
+  <text x="554" y="396" text-anchor="middle" font-family="Inter, DejaVu Sans, sans-serif" font-size="22" font-weight="700" fill="#F8FAFC">Client PC</text>
+  <text x="554" y="425" text-anchor="middle" font-family="Inter, DejaVu Sans, sans-serif" font-size="16" fill="#38BDF8">Laptop · Steam Deck</text>
+
+  <!-- Arrow 2: UDP LAN -->
+  <line x1="674" y1="395" x2="808" y2="395" stroke="#38BDF8" stroke-width="5" stroke-linecap="round"/>
+  <polygon points="804,385 824,395 804,405" fill="#818CF8"/>
+  <line x1="820" y1="414" x2="686" y2="414" stroke="#818CF8" stroke-width="2.5" stroke-dasharray="6,6" stroke-linecap="round"/>
+  <polygon points="690,408 674,414 690,420" fill="#38BDF8"/>
+  <text x="748" y="378" text-anchor="middle" font-family="JetBrains Mono, DejaVu Sans Mono, monospace" font-size="15" font-weight="700" fill="#38BDF8">20B UDP · LAN</text>
+  <text x="748" y="438" text-anchor="middle" font-family="JetBrains Mono, DejaVu Sans Mono, monospace" font-size="14" fill="#94A3B8">rumble feedback</text>
+
+  <!-- Box 3: Host -->
+  <rect x="836" y="358" width="312" height="88" rx="16" fill="#1E293B" stroke="#818CF8" stroke-width="2"/>
+  <text x="992" y="396" text-anchor="middle" font-family="Inter, DejaVu Sans, sans-serif" font-size="22" font-weight="700" fill="#F8FAFC">Gaming PC (Host)</text>
+  <text x="992" y="425" text-anchor="middle" font-family="Inter, DejaVu Sans, sans-serif" font-size="16" fill="#A5B4FC">Virtual Xbox 360 · ViGEm / uinput</text>
+
+  <!-- Feature pills -->
+  <g font-family="Inter, DejaVu Sans, sans-serif" font-size="19" font-weight="600">
+    <rect x="92" y="518" width="186" height="48" rx="24" fill="#0EA5E9" fill-opacity="0.16" stroke="#38BDF8" stroke-opacity="0.5"/>
+    <text x="185" y="549" text-anchor="middle" fill="#E0F2FE">Single Binary</text>
+
+    <rect x="298" y="518" width="224" height="48" rx="24" fill="#6366F1" fill-opacity="0.16" stroke="#818CF8" stroke-opacity="0.5"/>
+    <text x="410" y="549" text-anchor="middle" fill="#E0E7FF">Windows ↔ Linux</text>
+
+    <rect x="542" y="518" width="244" height="48" rx="24" fill="#0EA5E9" fill-opacity="0.16" stroke="#38BDF8" stroke-opacity="0.5"/>
+    <text x="664" y="549" text-anchor="middle" fill="#E0F2FE">Bidirectional Rumble</text>
+
+    <rect x="806" y="518" width="218" height="48" rx="24" fill="#10B981" fill-opacity="0.14" stroke="#34D399" stroke-opacity="0.45"/>
+    <text x="915" y="549" text-anchor="middle" fill="#D1FAE5">100% Offline LAN</text>
+
+    <rect x="1044" y="518" width="144" height="48" rx="24" fill="#334155" fill-opacity="0.45" stroke="#64748B" stroke-opacity="0.45"/>
+    <text x="1116" y="549" text-anchor="middle" fill="#CBD5E1">MIT · Rust</text>
+  </g>
+</svg>

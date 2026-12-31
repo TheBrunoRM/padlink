@@ -1,13 +1,18 @@
 [package]
-name = "padlink"
-version = "0.1.0"
+name = "padwarp"
+version = "0.2.0"
 edition = "2024"
-description = "Lightweight, low-latency single-binary UDP gamepad forwarder for LAN (Linux uinput & Windows ViGEmBus)"
+description = "Lightweight, low-latency single-binary UDP gamepad forwarder for LAN (Windows ViGEmBus & Linux uinput)"
 license = "MIT"
+repository = "https://github.com/TheBrunoRM/padwarp"
+readme = "README.md"
+keywords = ["gamepad", "controller", "lan", "udp", "vigem"]
+categories = ["games", "network-programming", "command-line-utilities"]
 
 [dependencies]
 clap = { version = "4", features = ["derive"] }
 crossterm = "0.28"
+ctrlc = { version = "3.4", features = ["termination"] }
 # Use XInput on Windows so client input works reliably in console windows and in the background
 # (WGI stops delivering gamepad events whenever the console window loses focus).
 gilrs = { version = "0.11", default-features = false, features = ["xinput"] }
@@ -20,6 +25,9 @@ libc = "0.2"
 
 [target.'cfg(target_os = "windows")'.dependencies]
 vigem-rust = { version = "0.2", default-features = false, features = ["x360"] }
+
+[target.'cfg(target_os = "windows")'.build-dependencies]
+winresource = "0.1"
 
 [profile.release]
 opt-level = 3

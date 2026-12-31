@@ -24,12 +24,12 @@ jobs:
         include:
           - name: linux-x86_64
             os: ubuntu-latest
-            bin: padlink
-            asset: padlink-linux-x86_64
+            bin: padwarp
+            asset: padwarp-linux-x86_64
           - name: windows-x86_64
             os: windows-latest
-            bin: padlink.exe
-            asset: padlink-windows-x86_64.exe
+            bin: padwarp.exe
+            asset: padwarp-windows-x86_64.exe
 
     steps:
       - name: Checkout repository
@@ -81,6 +81,9 @@ jobs:
           path: dist
           merge-multiple: true
 
+      - name: Generate SHA256SUMS.txt
+        run: cd dist && sha256sum * > SHA256SUMS.txt && cat SHA256SUMS.txt
+
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
@@ -98,6 +101,9 @@ jobs:
         with:
           path: dist
           merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        run: cd dist && sha256sum * > SHA256SUMS.txt && cat SHA256SUMS.txt
 
       - name: Update Nightly Release
         uses: softprops/action-gh-release@v2
