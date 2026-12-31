@@ -904,12 +904,12 @@ mod win {
 
     const DIDFT_OPTIONAL: u32 = 0x8000_0000;
 
-    // DirectInput MAKEDIPROP(n) passes small integer values cast to `*const GUID` rather than
+    // DirectInput MAKEDIPROP(n) passes small integer values as pointer-sized IDs rather than
     // pointers to 16-byte GUID structs.
-    const DIPROP_AXISMODE_PTR: *const GUID = 2usize as *const GUID;
-    const DIPROP_RANGE_PTR: *const GUID = 4usize as *const GUID;
-    const DIPROP_DEADZONE_PTR: *const GUID = 5usize as *const GUID;
-    const DIPROP_SATURATION_PTR: *const GUID = 6usize as *const GUID;
+    const DIPROP_AXISMODE_PTR: *const GUID = core::ptr::without_provenance(2);
+    const DIPROP_RANGE_PTR: *const GUID = core::ptr::without_provenance(4);
+    const DIPROP_DEADZONE_PTR: *const GUID = core::ptr::without_provenance(5);
+    const DIPROP_SATURATION_PTR: *const GUID = core::ptr::without_provenance(6);
 
     const DIJOY_NUM_OBJS: usize = 8 + 4 + 32;
 
