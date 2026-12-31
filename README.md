@@ -77,7 +77,7 @@ A common couch-gaming headache: your gaming PC is in another room streaming via 
   - Auto-recovers broken virtual pads and checks `PROTOCOL_VERSION` compatibility offline with a clear warning.
   - Clean shutdown on `[Q]`, `Ctrl+C`, `SIGTERM`, and Windows console `[X]` close (stops rumble and unplugs virtual pads).
   - Panic hook restores terminal state and pauses in interactive mode so errors stay readable on Windows double-click.
-- **Background-friendly Windows client:** uses XInput so inputs keep streaming even when `padwarp.exe` is minimized or behind another window.
+- **Background-friendly Windows client:** natively supports both XInput and DirectInput8 (`DISCL_BACKGROUND | DISCL_NONEXCLUSIVE`) with zero external DLLs, so controllers keep streaming even when `padwarp.exe` is minimized or behind another window.
 - **Live `[V]` verbose toggle** to inspect packets/inputs on the fly without restarting.
 
 ---
@@ -85,7 +85,7 @@ A common couch-gaming headache: your gaming PC is in another room streaming via 
 ## Requirements
 
 - **Windows (Server):** [ViGEmBus](https://github.com/nefarius/ViGEmBus/releases) installed (already included if you use Sunshine).
-- **Windows (Client):** XInput controllers work out of the box (up to 4 per Windows client, including in the background). For PlayStation (DualShock 4 / DualSense) or generic DirectInput USB pads on Windows, expose them as XInput via **DS4Windows**, **XOutput**, or **Steam**.
+- **Windows (Client):** works out of the box with XInput **and** native DirectInput8 controllers — including PlayStation (DualShock 4 / DualSense), Nintendo Switch Pro, Logitech DirectInput, and generic USB gamepads — with zero external DLLs and no DS4Windows / XOutput / Steam required. Custom DirectInput layouts can optionally be overridden via the `SDL_GAMECONTROLLERCONFIG` environment variable. *(Note: rumble is supported on XInput controllers; DirectInput devices run in non-exclusive background mode without Force Feedback.)*
 - **Linux (Server):** write access to `/dev/uinput`. Load with `sudo modprobe uinput` if missing, add your user to `input` (`sudo usermod -aG input $USER`, then re-login), and ensure a udev rule such as `KERNEL=="uinput", MODE="0660", GROUP="input"`.
 - **Linux (Client):** read access to `/dev/input/event*` (usually automatic for desktop sessions or members of the `input` group).
 - **LAN Firewall:** allow **UDP port `42069`** (default) on your private network (Windows Defender Firewall will prompt on first run — allow **Private networks**).
@@ -128,7 +128,7 @@ padwarp --host 192.168.1.50 --port 42069 --verbose
 | :--- | :--- |
 | `No servers found` during discovery | Make sure the server is running, both PCs are on the same LAN/subnet, and **UDP `42069`** is allowed on Private networks. You can also press **`M`** to type the server IP shown in the server window. |
 | `No response from server ...` on client | Usually Windows Firewall blocking inbound UDP `42069` on the host PC, or the server was closed/changed IP. |
-| PS4/PS5 or generic USB pad not detected on Windows | padwarp uses XInput on Windows for reliable background input. Expose DirectInput/PlayStation pads via **DS4Windows**, **XOutput**, or **Steam**. |
+| PS4/PS5 or generic USB pad not detected or mis-mapped on Windows | Native DirectInput8 support is built in (zero extra drivers/DLLs). Verify the controller appears in Windows (`joy.cpl`) and isn't exclusively grabbed by another app. If a rare generic USB pad has swapped buttons or axes, pass an SDL2 Windows mapping line in the `SDL_GAMECONTROLLERCONFIG` environment variable. |
 | `Could not connect to ViGEmBus` | Install [ViGEmBus](https://github.com/nefarius/ViGEmBus/releases) on the Windows host PC (or install Sunshine, which bundles it). |
 | `Permission denied opening /dev/uinput` | Add your user to `input` (`sudo usermod -aG input $USER`), add a udev rule (`KERNEL=="uinput", MODE="0660", GROUP="input"`), and re-login. |
 | `UDP port 42069 is already in use` | Another `padwarp` server is running, or another app uses that port. Pass `--port <port>` on both server and client. |
