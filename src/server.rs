@@ -52,18 +52,21 @@ fn local_lan_ipv4s() -> Vec<Ipv4Addr> {
     ips
 }
 
-fn bind_server_socket(port: u16) -> Result<UdpSocket, Box<dyn std::error::Error>> {
-    match UdpSocket::bind(("0.0.0.0", port)) {
+fn bind_server_socket(bind_ip: Ipv4Addr, port: u16) -> Result<UdpSocket, Box<dyn std::error::Error>> {
+    match UdpSocket::bind((bind_ip, port)) {
         Ok(socket) => Ok(socket),
         Err(e) => {
             let msg = match e.kind() {
                 io::ErrorKind::AddrInUse => format!(
-                    "UDP port {port} is already in use — is another padwarp server already running? Try --port <other>."
+                    "UDP {bind_ip}:{port} is already in use — is another padwarp server already running? Try --port <other>."
+                ),
+                io::ErrorKind::AddrNotAvailable => format!(
+                    "Cannot bind to {bind_ip}:{port} — that IPv4 address is not assigned to any local network interface."
                 ),
                 io::ErrorKind::PermissionDenied => format!(
-                    "Permission denied binding UDP port {port}. Try a port above 1024 with --port <port>."
+                    "Permission denied binding UDP {bind_ip}:{port}. Try a port above 1024 with --port <port>."
                 ),
-                _ => format!("Failed to bind UDP port {port}: {e}"),
+                _ => format!("Failed to bind UDP {bind_ip}:{port}: {e}"),
             };
             Err(msg.into())
         }
@@ -88,12 +91,13 @@ fn maybe_log_throttled(last_warn: &mut Option<Instant>, msg: &str) {
 }
 
 pub fn run_server(
+    bind_ip: Ipv4Addr,
     port: u16,
     running: Arc<AtomicBool>,
     verbose: Arc<AtomicBool>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let mut bus = VirtualPadBus::connect()?;
-    let socket = bind_server_socket(port)?;
+    let socket = bind_server_socket(bind_ip, port)?;
     socket.set_read_timeout(Some(Duration::from_millis(5)))?;
     let bound_port = socket.local_addr()?.port();
 
@@ -102,20 +106,36 @@ pub fn run_server(
         .and_then(|s| s.into_string().ok())
         .unwrap_or_else(|| "padwarp-server".to_string());
 
-    let lan_ips = local_lan_ipv4s();
-    if lan_ips.is_empty() {
-        log_info(&format!(
-            "[SERVER] Listening on UDP 0.0.0.0:{bound_port} as \"{host_name}\""
-        ));
+    if bind_ip.is_unspecified() {
+        let lan_ips = local_lan_ipv4s();
+        if lan_ips.is_empty() {
+            log_info(&format!(
+                "[SERVER] Listening on UDP 0.0.0.0:{bound_port} as \"{host_name}\""
+            ));
+        } else {
+            let ip_list = lan_ips
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", ");
+            log_info(&format!(
+                "[SERVER] Listening on UDP 0.0.0.0:{bound_port} as \"{host_name}\" (LAN IP: {ip_list})"
+            ));
+        }
     } else {
-        let ip_list = lan_ips
-            .iter()
-            .map(ToString::to_string)
-            .collect::<Vec<_>>()
-            .join(", ");
         log_info(&format!(
-            "[SERVER] Listening on UDP 0.0.0.0:{bound_port} as \"{host_name}\" (LAN IP: {ip_list})"
+            "[SERVER] Listening on UDP {bind_ip}:{bound_port} as \"{host_name}\""
         ));
+        if bind_ip.is_loopback() {
+            log_info(&format!(
+                "[SERVER] Note: bound to loopback — only local clients (--host {bind_ip}) can connect."
+            ));
+        } else {
+            #[cfg(target_os = "linux")]
+            log_info(&format!(
+                "[SERVER] Note: binding a specific IP on Linux may prevent global broadcast auto-discovery; connect directly with --host {bind_ip} if needed."
+            ));
+        }
     }
     log_info("[SERVER] Keys: [V] toggle verbose logs | [Q] quit");
 

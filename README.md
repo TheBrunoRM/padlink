@@ -107,14 +107,17 @@ Press **`S`** for Server (gaming PC) or **`C`** for Client (PC with controllers 
 ### CLI flags
 
 ```bash
-# Start directly as server (gaming PC)
+# Start directly as server (listens on all IPv4 interfaces, 0.0.0.0)
 padwarp --server
+
+# Bind server to a specific local interface or VPN IP (implies --server)
+padwarp --bind 192.168.1.50
 
 # Start directly as client (auto-discovers server on LAN)
 padwarp --client
 
-# Start directly as client pointing to a specific IPv4 or hostname, with verbose logging
-padwarp --client --host 192.168.1.50 --port 42069 --verbose
+# Connect directly to a specific IPv4 or hostname (implies --client)
+padwarp --host 192.168.1.50 --port 42069 --verbose
 ```
 
 ---

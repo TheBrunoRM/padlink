@@ -10,7 +10,7 @@ use crossterm::terminal::{disable_raw_mode, enable_raw_mode};
 use log::log_info;
 use protocol::DEFAULT_PORT;
 use std::io::{self, Write};
-use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, ToSocketAddrs};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
@@ -36,6 +36,10 @@ struct Cli {
     /// Target server IPv4 address or hostname (implies --client, skips LAN auto-discovery)
     #[arg(short = 'H', long = "host", conflicts_with = "server")]
     host: Option<String>,
+
+    /// Local IPv4 address to bind to in server mode (implies --server, default: 0.0.0.0)
+    #[arg(short = 'b', long = "bind", conflicts_with_all = ["client", "host"])]
+    bind: Option<Ipv4Addr>,
 
     /// UDP port to use for discovery and input streaming (1-65535)
     #[arg(
@@ -312,10 +316,10 @@ fn main() {
     }));
 
     let cli = Cli::parse();
-    let interactive = !cli.server && !cli.client && cli.host.is_none();
+    let interactive = !cli.server && !cli.client && cli.host.is_none() && cli.bind.is_none();
     INTERACTIVE_SESSION.store(interactive, Ordering::Relaxed);
 
-    let mode = if cli.server {
+    let mode = if cli.server || cli.bind.is_some() {
         Mode::Server
     } else if cli.client || cli.host.is_some() {
         Mode::Client
@@ -346,7 +350,12 @@ fn main() {
             let key_handle = raw_guard
                 .as_ref()
                 .map(|_| spawn_key_listener(Arc::clone(&running), Arc::clone(&verbose)));
-            let res = server::run_server(cli.port, Arc::clone(&running), Arc::clone(&verbose));
+            let res = server::run_server(
+                cli.bind.unwrap_or(Ipv4Addr::UNSPECIFIED),
+                cli.port,
+                Arc::clone(&running),
+                Arc::clone(&verbose),
+            );
             running.store(false, Ordering::Relaxed);
             if let Some(handle) = key_handle {
                 let _ = handle.join();
@@ -411,5 +420,27 @@ mod tests {
         assert!(!cli.client);
         assert_eq!(cli.host.as_deref(), Some("192.168.1.10"));
         assert!(Cli::try_parse_from(["padwarp", "--server", "--host", "192.168.1.10"]).is_err());
+    }
+
+    #[test]
+    fn cli_bind_implies_server_and_conflicts_with_client_and_host() {
+        let cli = Cli::try_parse_from(["padwarp", "--bind", "192.168.1.50"]).unwrap();
+        assert!(!cli.server);
+        assert!(!cli.client);
+        assert!(cli.host.is_none());
+        assert_eq!(cli.bind, Some(Ipv4Addr::new(192, 168, 1, 50)));
+        assert!(Cli::try_parse_from(["padwarp", "--server", "--bind", "127.0.0.1"]).is_ok());
+        assert!(Cli::try_parse_from(["padwarp", "--client", "--bind", "192.168.1.50"]).is_err());
+        assert!(
+            Cli::try_parse_from([
+                "padwarp",
+                "--host",
+                "192.168.1.10",
+                "--bind",
+                "192.168.1.50"
+            ])
+            .is_err()
+        );
+        assert!(Cli::try_parse_from(["padwarp", "--bind", "::1"]).is_err());
     }
 }
