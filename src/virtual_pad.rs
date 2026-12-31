@@ -38,10 +38,25 @@ impl std::error::Error for PadError {}
 #[cfg(any(target_os = "linux", test))]
 mod ff_state {
     use crate::protocol::RumbleState;
-    use std::collections::{HashMap, HashSet};
+    use std::collections::HashMap;
+    use std::time::{Duration, Instant};
 
     pub const FF_GAIN_CODE: u16 = 0x60;
     pub const FF_AUTOCENTER_CODE: u16 = 0x61;
+
+    #[derive(Debug, Clone, Copy)]
+    struct FfEffectSpec {
+        strong: u16,
+        weak: u16,
+        length_ms: u16,
+        delay_ms: u16,
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    struct ActiveEffect {
+        start_at: Instant,
+        end_at: Option<Instant>,
+    }
 
     /// Scales a 16-bit Linux FF magnitude by a 16-bit gain into 0..=255 while keeping
     /// non-zero rumble values at least 1 so subtle motor effects are not truncated to 0.
@@ -55,8 +70,8 @@ mod ff_state {
     }
 
     pub struct LinuxFfState {
-        effects: HashMap<i16, (u16, u16)>,
-        active: HashSet<i16>,
+        effects: HashMap<i16, FfEffectSpec>,
+        active: HashMap<i16, ActiveEffect>,
         gain: u16,
         last_rumble: RumbleState,
     }
@@ -65,7 +80,7 @@ mod ff_state {
         fn default() -> Self {
             Self {
                 effects: HashMap::new(),
-                active: HashSet::new(),
+                active: HashMap::new(),
                 gain: u16::MAX,
                 last_rumble: RumbleState::default(),
             }
@@ -73,50 +88,88 @@ mod ff_state {
     }
 
     impl LinuxFfState {
-        pub fn on_upload(&mut self, id: i16, strong: u16, weak: u16) -> Option<RumbleState> {
-            self.effects.insert(id, (strong, weak));
-            if self.active.contains(&id) {
-                self.recompute()
+        pub fn on_upload(
+            &mut self,
+            id: i16,
+            strong: u16,
+            weak: u16,
+            length_ms: u16,
+            delay_ms: u16,
+            now: Instant,
+        ) -> Option<RumbleState> {
+            self.effects.insert(
+                id,
+                FfEffectSpec {
+                    strong,
+                    weak,
+                    length_ms,
+                    delay_ms,
+                },
+            );
+            if let Some(act) = self.active.get_mut(&id) {
+                if length_ms == 0 {
+                    act.end_at = None;
+                }
+                self.recompute(now)
             } else {
                 None
             }
         }
 
-        pub fn on_erase(&mut self, id: i16) -> Option<RumbleState> {
+        pub fn on_erase(&mut self, id: i16, now: Instant) -> Option<RumbleState> {
             self.effects.remove(&id);
-            if self.active.remove(&id) {
-                self.recompute()
+            if self.active.remove(&id).is_some() {
+                self.recompute(now)
             } else {
                 None
             }
         }
 
-        pub fn on_ff_event(&mut self, code: u16, value: i32) -> Option<RumbleState> {
+        pub fn on_ff_event(&mut self, code: u16, value: i32, now: Instant) -> Option<RumbleState> {
             match code {
                 FF_GAIN_CODE => {
                     self.gain = value.clamp(0, i32::from(u16::MAX)) as u16;
-                    self.recompute()
+                    self.recompute(now)
                 }
                 FF_AUTOCENTER_CODE => None,
                 _ => {
                     let id = code as i16;
-                    if value > 0 && self.effects.contains_key(&id) {
-                        self.active.insert(id);
-                    } else if value <= 0 {
+                    if value > 0 {
+                        if let Some(&spec) = self.effects.get(&id) {
+                            let start_at = now + Duration::from_millis(u64::from(spec.delay_ms));
+                            let end_at = if spec.length_ms == 0 {
+                                None
+                            } else {
+                                let total_ms = u64::from(spec.length_ms).saturating_mul(value as u64);
+                                Some(start_at + Duration::from_millis(total_ms))
+                            };
+                            self.active.insert(id, ActiveEffect { start_at, end_at });
+                        }
+                    } else {
                         self.active.remove(&id);
                     }
-                    self.recompute()
+                    self.recompute(now)
                 }
             }
         }
 
-        fn recompute(&mut self) -> Option<RumbleState> {
+        /// Advances time-based effect windows so finite effects stop and delayed effects start
+        /// even when no new kernel FF events arrive.
+        pub fn tick(&mut self, now: Instant) -> Option<RumbleState> {
+            self.recompute(now)
+        }
+
+        fn recompute(&mut self, now: Instant) -> Option<RumbleState> {
+            self.active.retain(|_, act| act.end_at.is_none_or(|end| now < end));
+
             let mut max_strong = 0u16;
             let mut max_weak = 0u16;
-            for id in &self.active {
-                if let Some(&(strong, weak)) = self.effects.get(id) {
-                    max_strong = max_strong.max(strong);
-                    max_weak = max_weak.max(weak);
+            for (id, act) in &self.active {
+                if now >= act.start_at
+                    && let Some(spec) = self.effects.get(id)
+                {
+                    max_strong = max_strong.max(spec.strong);
+                    max_weak = max_weak.max(spec.weak);
                 }
             }
             let rumble = RumbleState {
@@ -147,14 +200,17 @@ mod backend {
     };
     use std::io;
     use std::os::unix::io::AsRawFd;
+    use std::time::Instant;
 
     pub struct VirtualPadBus;
 
     impl VirtualPadBus {
         pub fn connect() -> Result<Self, PadError> {
-            // Probe /dev/uinput upfront so permission or missing-module issues fail immediately
-            // with actionable instructions instead of repeating on every incoming client packet.
+            // Probe /dev/uinput upfront (read+write, matching evdev::VirtualDeviceBuilder::new)
+            // so permission or missing-module issues fail immediately with actionable instructions
+            // instead of repeating on every incoming client packet.
             std::fs::OpenOptions::new()
+                .read(true)
                 .write(true)
                 .open("/dev/uinput")
                 .map_err(|e| match e.kind() {
@@ -189,6 +245,7 @@ mod backend {
 
             let mut ff = AttributeSet::<FFEffectType>::new();
             ff.insert(FFEffectType::FF_RUMBLE);
+            ff.insert(FFEffectType::FF_GAIN);
 
             let stick_info = AbsInfo::new(0, -32768, 32767, 16, 128, 0);
             let trigger_info = AbsInfo::new(0, 0, 255, 0, 0, 0);
@@ -294,46 +351,67 @@ mod backend {
                 .map_err(|e| PadError::new(format!("uinput emit failed: {e}")))
         }
 
-        /// Polls non-blocking kernel force-feedback events and returns the latest rumble update.
+        /// Polls non-blocking kernel force-feedback events and advances active effect timers,
+        /// returning the latest rumble update if changed.
         pub fn poll_rumble(&mut self) -> Option<RumbleState> {
+            let now = Instant::now();
             let mut latest: Option<RumbleState> = None;
 
-            let pending: Vec<_> = match self.device.fetch_events() {
-                Ok(iter) => iter.collect(),
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => return None,
-                Err(_) => return None,
-            };
-
-            for ev in pending {
-                let update = match ev.kind() {
-                    InputEventKind::UInput(code) if code == UInputEventType::UI_FF_UPLOAD.0 => {
-                        if let Ok(upload) = self.device.process_ff_upload(ev)
-                            && let FFEffectKind::Rumble {
-                                strong_magnitude,
-                                weak_magnitude,
-                            } = upload.effect().kind
-                        {
-                            self.ff
-                                .on_upload(upload.effect_id(), strong_magnitude, weak_magnitude)
-                        } else {
-                            None
-                        }
-                    }
-                    InputEventKind::UInput(code) if code == UInputEventType::UI_FF_ERASE.0 => {
-                        if let Ok(erase) = self.device.process_ff_erase(ev) {
-                            self.ff.on_erase(erase.effect_id() as i16)
-                        } else {
-                            None
-                        }
-                    }
-                    _ if ev.event_type() == EventType::FORCEFEEDBACK => {
-                        self.ff.on_ff_event(ev.code(), ev.value())
-                    }
-                    _ => None,
+            for _ in 0..8 {
+                let pending: Vec<_> = match self.device.fetch_events() {
+                    Ok(iter) => iter.collect(),
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                    Err(_) => break,
                 };
-                if let Some(rumble) = update {
-                    latest = Some(rumble);
+                if pending.is_empty() {
+                    break;
                 }
+
+                for ev in pending {
+                    let update = match ev.kind() {
+                        InputEventKind::UInput(code) if code == UInputEventType::UI_FF_UPLOAD.0 => {
+                            if let Ok(upload) = self.device.process_ff_upload(ev) {
+                                let eff = upload.effect();
+                                if let FFEffectKind::Rumble {
+                                    strong_magnitude,
+                                    weak_magnitude,
+                                } = eff.kind
+                                {
+                                    self.ff.on_upload(
+                                        upload.effect_id(),
+                                        strong_magnitude,
+                                        weak_magnitude,
+                                        eff.replay.length,
+                                        eff.replay.delay,
+                                        now,
+                                    )
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            }
+                        }
+                        InputEventKind::UInput(code) if code == UInputEventType::UI_FF_ERASE.0 => {
+                            if let Ok(erase) = self.device.process_ff_erase(ev) {
+                                self.ff.on_erase(erase.effect_id() as i16, now)
+                            } else {
+                                None
+                            }
+                        }
+                        _ if ev.event_type() == EventType::FORCEFEEDBACK => {
+                            self.ff.on_ff_event(ev.code(), ev.value(), now)
+                        }
+                        _ => None,
+                    };
+                    if let Some(rumble) = update {
+                        latest = Some(rumble);
+                    }
+                }
+            }
+
+            if let Some(rumble) = self.ff.tick(now) {
+                latest = Some(rumble);
             }
 
             latest
@@ -466,6 +544,7 @@ pub use backend::{VirtualPad, VirtualPadBus};
 mod tests {
     use super::ff_state::{FF_AUTOCENTER_CODE, FF_GAIN_CODE, LinuxFfState, scale_ff_magnitude};
     use super::RumbleState;
+    use std::time::{Duration, Instant};
 
     #[test]
     fn scale_ff_magnitude_preserves_light_rumble_and_applies_gain() {
@@ -479,98 +558,165 @@ mod tests {
 
     #[test]
     fn linux_ff_gain_scales_instead_of_killing_rumble() {
+        let now = Instant::now();
         let mut ff = LinuxFfState::default();
-        assert_eq!(ff.on_upload(1, u16::MAX, 0x8000), None);
+        assert_eq!(ff.on_upload(1, u16::MAX, 0x8000, 0, 0, now), None);
         assert_eq!(
-            ff.on_ff_event(1, 1),
+            ff.on_ff_event(1, 1, now),
             Some(RumbleState {
                 large: 255,
                 small: 128,
             })
         );
         assert_eq!(
-            ff.on_ff_event(FF_GAIN_CODE, 0x8000),
+            ff.on_ff_event(FF_GAIN_CODE, 0x8000, now),
             Some(RumbleState {
                 large: 128,
                 small: 64,
             })
         );
         assert_eq!(
-            ff.on_ff_event(FF_GAIN_CODE, 0),
+            ff.on_ff_event(FF_GAIN_CODE, 0, now),
             Some(RumbleState { large: 0, small: 0 })
         );
     }
 
     #[test]
     fn linux_ff_autocenter_is_ignored() {
+        let now = Instant::now();
         let mut ff = LinuxFfState::default();
-        ff.on_upload(1, u16::MAX, 0);
+        ff.on_upload(1, u16::MAX, 0, 0, 0, now);
         assert_eq!(
-            ff.on_ff_event(1, 1),
+            ff.on_ff_event(1, 1, now),
             Some(RumbleState {
                 large: 255,
                 small: 0,
             })
         );
-        assert_eq!(ff.on_ff_event(FF_AUTOCENTER_CODE, 0), None);
-        assert_eq!(ff.on_ff_event(FF_AUTOCENTER_CODE, u16::MAX as i32), None);
+        assert_eq!(ff.on_ff_event(FF_AUTOCENTER_CODE, 0, now), None);
+        assert_eq!(
+            ff.on_ff_event(FF_AUTOCENTER_CODE, u16::MAX as i32, now),
+            None
+        );
     }
 
     #[test]
     fn linux_ff_tracks_multiple_concurrent_effects() {
+        let now = Instant::now();
         let mut ff = LinuxFfState::default();
-        ff.on_upload(0, 0x8000, 0x4000);
-        ff.on_upload(1, 0x4000, 0xC000);
+        ff.on_upload(0, 0x8000, 0x4000, 0, 0, now);
+        ff.on_upload(1, 0x4000, 0xC000, 0, 0, now);
 
         assert_eq!(
-            ff.on_ff_event(0, 1),
+            ff.on_ff_event(0, 1, now),
             Some(RumbleState {
                 large: 128,
                 small: 64,
             })
         );
         assert_eq!(
-            ff.on_ff_event(1, 1),
+            ff.on_ff_event(1, 1, now),
             Some(RumbleState {
                 large: 128,
                 small: 191,
             })
         );
         assert_eq!(
-            ff.on_ff_event(0, 0),
+            ff.on_ff_event(0, 0, now),
             Some(RumbleState {
                 large: 64,
                 small: 191,
             })
         );
         assert_eq!(
-            ff.on_ff_event(1, 0),
+            ff.on_ff_event(1, 0, now),
             Some(RumbleState { large: 0, small: 0 })
         );
     }
 
     #[test]
     fn linux_ff_live_upload_and_erase_update_active_rumble() {
+        let now = Instant::now();
         let mut ff = LinuxFfState::default();
-        ff.on_upload(2, 0x4000, 0);
+        ff.on_upload(2, 0x4000, 0, 0, 0, now);
         assert_eq!(
-            ff.on_ff_event(2, 1),
+            ff.on_ff_event(2, 1, now),
             Some(RumbleState {
                 large: 64,
                 small: 0,
             })
         );
         assert_eq!(
-            ff.on_upload(2, u16::MAX, 0),
+            ff.on_upload(2, u16::MAX, 0, 0, 0, now),
             Some(RumbleState {
                 large: 255,
                 small: 0,
             })
         );
         assert_eq!(
-            ff.on_erase(2),
+            ff.on_erase(2, now),
             Some(RumbleState { large: 0, small: 0 })
         );
-        assert_eq!(ff.on_ff_event(2, 1), None);
+        assert_eq!(ff.on_ff_event(2, 1, now), None);
+    }
+
+    #[test]
+    fn linux_ff_finite_duration_expires_on_tick() {
+        let t0 = Instant::now();
+        let mut ff = LinuxFfState::default();
+        ff.on_upload(0, u16::MAX, 0x4000, 150, 0, t0);
+        assert_eq!(
+            ff.on_ff_event(0, 1, t0),
+            Some(RumbleState {
+                large: 255,
+                small: 64,
+            })
+        );
+        assert_eq!(ff.tick(t0 + Duration::from_millis(149)), None);
+        assert_eq!(
+            ff.tick(t0 + Duration::from_millis(150)),
+            Some(RumbleState { large: 0, small: 0 })
+        );
+        assert_eq!(ff.tick(t0 + Duration::from_millis(300)), None);
+    }
+
+    #[test]
+    fn linux_ff_repeat_count_multiplies_duration() {
+        let t0 = Instant::now();
+        let mut ff = LinuxFfState::default();
+        ff.on_upload(0, 0x8000, 0, 100, 0, t0);
+        assert_eq!(
+            ff.on_ff_event(0, 3, t0),
+            Some(RumbleState {
+                large: 128,
+                small: 0,
+            })
+        );
+        assert_eq!(ff.tick(t0 + Duration::from_millis(299)), None);
+        assert_eq!(
+            ff.tick(t0 + Duration::from_millis(300)),
+            Some(RumbleState { large: 0, small: 0 })
+        );
+    }
+
+    #[test]
+    fn linux_ff_delay_starts_and_expires_on_tick() {
+        let t0 = Instant::now();
+        let mut ff = LinuxFfState::default();
+        ff.on_upload(0, 0, u16::MAX, 120, 50, t0);
+        assert_eq!(ff.on_ff_event(0, 1, t0), None);
+        assert_eq!(ff.tick(t0 + Duration::from_millis(49)), None);
+        assert_eq!(
+            ff.tick(t0 + Duration::from_millis(50)),
+            Some(RumbleState {
+                large: 0,
+                small: 255,
+            })
+        );
+        assert_eq!(ff.tick(t0 + Duration::from_millis(169)), None);
+        assert_eq!(
+            ff.tick(t0 + Duration::from_millis(170)),
+            Some(RumbleState { large: 0, small: 0 })
+        );
     }
 }
