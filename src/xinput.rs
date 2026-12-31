@@ -275,9 +275,9 @@ mod win {
 
         pub fn stop_all_rumble(&mut self) {
             let vib = XINPUT_VIBRATION::default();
-            for slot in 0..XINPUT_MAX_SLOTS {
-                if self.rumble_timers[slot].is_active() {
-                    self.rumble_timers[slot].clear();
+            for (slot, timer) in self.rumble_timers.iter_mut().enumerate() {
+                if timer.is_active() {
+                    timer.clear();
                     let _ = unsafe { XInputSetState(slot as u32, &vib) };
                 }
             }

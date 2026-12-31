@@ -138,9 +138,9 @@ impl<'a> ClientSession<'a> {
     }
 
     fn disconnect_pad(&mut self, key: LocalPadKey) {
-        if let Some(mut pad) = self.tracked.remove(&key) {
+        if let Some(pad) = self.tracked.remove(&key) {
             #[cfg(not(target_os = "windows"))]
-            if let Some(effect) = pad.rumble_effect.take() {
+            if let Some(effect) = pad.rumble_effect {
                 let _ = effect.stop();
             }
             let pkt = Packet::encode_disconnect(pad.net_id);
