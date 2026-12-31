@@ -78,6 +78,34 @@ impl Drop for RawModeGuard {
     }
 }
 
+/// Raises the Windows system timer resolution to 1 ms while streaming so 2 ms sleep/timeout
+/// intervals do not get rounded up to the default 15.6 ms tick granularity.
+#[cfg(target_os = "windows")]
+struct HighResTimerGuard {
+    active: bool,
+}
+
+#[cfg(target_os = "windows")]
+impl HighResTimerGuard {
+    fn acquire() -> Self {
+        let active = unsafe {
+            windows::Win32::Media::timeBeginPeriod(1) == windows::Win32::Media::TIMERR_NOERROR
+        };
+        Self { active }
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl Drop for HighResTimerGuard {
+    fn drop(&mut self) {
+        if self.active {
+            unsafe {
+                let _ = windows::Win32::Media::timeEndPeriod(1);
+            }
+        }
+    }
+}
+
 fn read_single_key() -> io::Result<Option<(KeyCode, KeyModifiers)>> {
     if event::poll(Duration::from_millis(50))?
         && let KeyEventWrapper::Key(k) = event::read()?
@@ -362,6 +390,8 @@ fn main() {
     let result = match mode {
         Mode::Server => {
             install_signal_handler(&running);
+            #[cfg(target_os = "windows")]
+            let _timer_guard = HighResTimerGuard::acquire();
             let raw_guard = RawModeGuard::enter().ok();
             let key_handle = raw_guard
                 .as_ref()
@@ -382,6 +412,8 @@ fn main() {
         Mode::Client => match resolve_server(cli.host, cli.port) {
             Ok(Some(addr)) => {
                 install_signal_handler(&running);
+                #[cfg(target_os = "windows")]
+                let _timer_guard = HighResTimerGuard::acquire();
                 let raw_guard = RawModeGuard::enter().ok();
                 let key_handle = raw_guard
                     .as_ref()
