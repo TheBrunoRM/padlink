@@ -17,6 +17,7 @@ const CLEANUP_INTERVAL: Duration = Duration::from_millis(100);
 const CREATE_RETRY_COOLDOWN: Duration = Duration::from_secs(2);
 const DISCONNECT_GRACE: Duration = Duration::from_millis(500);
 const RUMBLE_POLL_INTERVAL: Duration = Duration::from_millis(2);
+const IDLE_READ_TIMEOUT: Duration = Duration::from_millis(50);
 const RUMBLE_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(1);
 const ACK_INTERVAL: Duration = Duration::from_secs(1);
 const WARN_LOG_COOLDOWN: Duration = Duration::from_secs(5);
@@ -114,7 +115,8 @@ pub fn run_server(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let mut bus = VirtualPadBus::connect()?;
     let socket = bind_server_socket(bind_ip, port)?;
-    socket.set_read_timeout(Some(RUMBLE_POLL_INTERVAL))?;
+    socket.set_read_timeout(Some(IDLE_READ_TIMEOUT))?;
+    let mut fast_read_timeout = false;
     let bound_port = socket.local_addr()?.port();
 
     let host_name = hostname::get()
@@ -348,6 +350,7 @@ pub fn run_server(
                     io::ErrorKind::WouldBlock
                         | io::ErrorKind::TimedOut
                         | io::ErrorKind::ConnectionReset
+                        | io::ErrorKind::Interrupted
                 ) => {}
             Err(e) => {
                 maybe_log_throttled(
@@ -442,6 +445,19 @@ pub fn run_server(
             }
 
             client_last_ack.retain(|addr, _| pads.keys().any(|(src, _)| src == addr));
+        }
+
+        // Poll at 2 ms only while at least one pad is active so idle servers sleep 25x longer.
+        let want_fast_timeout = !pads.is_empty();
+        if want_fast_timeout != fast_read_timeout {
+            let timeout = if want_fast_timeout {
+                RUMBLE_POLL_INTERVAL
+            } else {
+                IDLE_READ_TIMEOUT
+            };
+            if socket.set_read_timeout(Some(timeout)).is_ok() {
+                fast_read_timeout = want_fast_timeout;
+            }
         }
     }
 
