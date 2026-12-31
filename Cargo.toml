@@ -13,11 +13,13 @@ categories = ["games", "network-programming", "command-line-utilities"]
 clap = { version = "4", features = ["derive"] }
 crossterm = "0.28"
 ctrlc = { version = "3.4", features = ["termination"] }
-# Use XInput on Windows so client input works reliably in console windows and in the background
-# (WGI stops delivering gamepad events whenever the console window loses focus).
-gilrs = { version = "0.11", default-features = false, features = ["xinput"] }
 hostname = "0.4"
 if-addrs = "0.16"
+
+[target.'cfg(not(target_os = "windows"))'.dependencies]
+# Linux/non-Windows uses gilrs (epoll/evdev); Windows uses native Win32 XInput + DirectInput8.
+# `features = ["xinput"]` is required by gilrs-core's unconditional compile_error! guard even on Linux.
+gilrs = { version = "0.11", default-features = false, features = ["xinput"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 evdev = "0.12"
