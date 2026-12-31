@@ -82,6 +82,22 @@ fn is_stale_post_disconnect(
     now.duration_since(disconnected_at) < DISCONNECT_GRACE && !is_newer_seq(seq, last_seq)
 }
 
+fn should_send_ack(last_ack: Option<Instant>, now: Instant) -> bool {
+    last_ack.is_none_or(|t| now.duration_since(t) >= ACK_INTERVAL)
+}
+
+fn maybe_send_ack(
+    socket: &UdpSocket,
+    client_last_ack: &mut HashMap<SocketAddr, Instant>,
+    src: SocketAddr,
+    now: Instant,
+) {
+    if should_send_ack(client_last_ack.get(&src).copied(), now) {
+        let _ = socket.send_to(&Packet::encode_ack(), src);
+        client_last_ack.insert(src, now);
+    }
+}
+
 fn maybe_log_throttled(last_warn: &mut Option<Instant>, msg: &str) {
     let now = Instant::now();
     if last_warn.is_none_or(|t| now.duration_since(t) >= WARN_LOG_COOLDOWN) {
@@ -98,7 +114,7 @@ pub fn run_server(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let mut bus = VirtualPadBus::connect()?;
     let socket = bind_server_socket(bind_ip, port)?;
-    socket.set_read_timeout(Some(Duration::from_millis(5)))?;
+    socket.set_read_timeout(Some(RUMBLE_POLL_INTERVAL))?;
     let bound_port = socket.local_addr()?.port();
 
     let host_name = hostname::get()
@@ -171,15 +187,6 @@ pub fn run_server(
                         let key = (src, controller_id);
                         let now = Instant::now();
 
-                        // Acknowledge new clients immediately so they know the path is healthy.
-                        let should_ack = client_last_ack
-                            .get(&src)
-                            .is_none_or(|t| now.duration_since(*t) >= ACK_INTERVAL);
-                        if should_ack {
-                            let _ = socket.send_to(&Packet::encode_ack(), src);
-                            client_last_ack.insert(src, now);
-                        }
-
                         if let Some(active) = pads.get_mut(&key) {
                             if !is_newer_seq(seq, active.last_seq) {
                                 continue;
@@ -187,11 +194,14 @@ pub fn run_server(
                             active.last_seq = seq;
                             active.last_seen = now;
                             active.neutralized = false;
-                            if active.applied_state != Some(state) {
+                            if active.applied_state == Some(state) {
+                                maybe_send_ack(&socket, &mut client_last_ack, src, now);
+                            } else {
                                 match active.pad.update(state) {
                                     Ok(()) => {
                                         active.applied_state = Some(state);
                                         active.consecutive_errors = 0;
+                                        maybe_send_ack(&socket, &mut client_last_ack, src, now);
                                         log_verbose(
                                             &verbose,
                                             &format!(
@@ -208,6 +218,7 @@ pub fn run_server(
                                     }
                                     Err(e) if e.transient => {
                                         // Driver still finishing pad startup; next packet/keepalive will retry.
+                                        maybe_send_ack(&socket, &mut client_last_ack, src, now);
                                     }
                                     Err(e) => {
                                         active.consecutive_errors += 1;
@@ -290,6 +301,7 @@ pub fn run_server(
                                             consecutive_errors: 0,
                                         },
                                     );
+                                    maybe_send_ack(&socket, &mut client_last_ack, src, now);
                                     log_info(&format!(
                                         "[+] Virtual pad #{controller_id} plugged in (from {src}, active: {})",
                                         pads.len()
@@ -460,5 +472,20 @@ mod tests {
         assert!(is_stale_post_disconnect(u16::MAX, 0, base, within_grace));
         assert!(!is_stale_post_disconnect(0, u16::MAX, base, within_grace));
         assert!(!is_stale_post_disconnect(9, 10, base, after_grace));
+    }
+
+    #[test]
+    fn should_send_ack_respects_interval() {
+        let base = Instant::now();
+        assert!(should_send_ack(None, base));
+        assert!(!should_send_ack(
+            Some(base),
+            base + Duration::from_millis(500)
+        ));
+        assert!(!should_send_ack(
+            Some(base),
+            base + ACK_INTERVAL - Duration::from_millis(1)
+        ));
+        assert!(should_send_ack(Some(base), base + ACK_INTERVAL));
     }
 }
