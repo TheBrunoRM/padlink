@@ -24,20 +24,180 @@ const SERVER_UNREACHABLE_TIMEOUT: Duration = Duration::from_secs(3);
 const WARN_LOG_COOLDOWN: Duration = Duration::from_secs(5);
 const RELEASES_URL: &str = "https://github.com/TheBrunoRM/padwarp/releases";
 
+#[cfg(target_os = "windows")]
+const DINPUT_ENUM_INTERVAL: Duration = Duration::from_millis(1500);
+#[cfg(target_os = "windows")]
+const XINPUT_TAG: &str = "[XInput]";
+#[cfg(target_os = "windows")]
+const DINPUT_TAG: &str = "[DirectInput]";
+#[cfg(not(target_os = "windows"))]
+const XINPUT_TAG: &str = "";
+
 #[derive(Debug, Clone)]
 pub struct DiscoveredServer {
     pub addr: SocketAddr,
     pub hostname: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum LocalPadKey {
+    Gilrs(GamepadId),
+    #[cfg(target_os = "windows")]
+    DirectInput(crate::dinput::RawGuid),
+}
+
 struct TrackedPad {
     net_id: u8,
     seq: u16,
+    name: String,
+    backend_tag: &'static str,
     last_state: GamepadState,
     last_sent: Instant,
     pending_analog: bool,
     last_rumble: RumbleState,
     rumble_effect: Option<Effect>,
+}
+
+struct PadMeta<'a> {
+    name: String,
+    backend_tag: &'static str,
+    detail: &'a str,
+    verb: &'a str,
+}
+
+struct ClientSession<'a> {
+    socket: &'a UdpSocket,
+    tracked: HashMap<LocalPadKey, TrackedPad>,
+    last_seq_by_net_id: [u16; 256],
+    first_stream_at: Option<Instant>,
+    verbose: &'a AtomicBool,
+}
+
+impl<'a> ClientSession<'a> {
+    fn new(socket: &'a UdpSocket, verbose: &'a AtomicBool) -> Self {
+        Self {
+            socket,
+            tracked: HashMap::new(),
+            last_seq_by_net_id: [0u16; 256],
+            first_stream_at: None,
+            verbose,
+        }
+    }
+
+    fn register_pad(&mut self, key: LocalPadKey, meta: PadMeta<'_>, state: GamepadState) {
+        if self.tracked.contains_key(&key) {
+            return;
+        }
+        let Some(net_id) = next_free_net_id(self.tracked.values().map(|p| p.net_id)) else {
+            return;
+        };
+        let seq = self.last_seq_by_net_id[usize::from(net_id)].wrapping_add(1);
+        self.last_seq_by_net_id[usize::from(net_id)] = seq;
+        let pkt = Packet::encode_state(net_id, seq, state);
+        let _ = self.socket.send(&pkt);
+        self.first_stream_at.get_or_insert_with(Instant::now);
+        if meta.backend_tag.is_empty() {
+            log_info(&format!(
+                "[+] Local pad #{net_id} {}: \"{}\" ({})",
+                meta.verb, meta.name, meta.detail
+            ));
+        } else {
+            log_info(&format!(
+                "[+] Local pad #{net_id} {} {}: \"{}\" ({})",
+                meta.backend_tag, meta.verb, meta.name, meta.detail
+            ));
+        }
+        self.tracked.insert(
+            key,
+            TrackedPad {
+                net_id,
+                seq,
+                name: meta.name,
+                backend_tag: meta.backend_tag,
+                last_state: state,
+                last_sent: Instant::now(),
+                pending_analog: false,
+                last_rumble: RumbleState::default(),
+                rumble_effect: None,
+            },
+        );
+    }
+
+    fn disconnect_pad(&mut self, key: LocalPadKey) {
+        if let Some(mut pad) = self.tracked.remove(&key) {
+            if let Some(effect) = pad.rumble_effect.take() {
+                let _ = effect.stop();
+            }
+            let pkt = Packet::encode_disconnect(pad.net_id);
+            let _ = self.socket.send(&pkt);
+            let _ = self.socket.send(&pkt);
+            if pad.backend_tag.is_empty() {
+                log_info(&format!(
+                    "[-] Local pad #{} disconnected: \"{}\"",
+                    pad.net_id, pad.name
+                ));
+            } else {
+                log_info(&format!(
+                    "[-] Local pad #{} {} disconnected: \"{}\"",
+                    pad.net_id, pad.backend_tag, pad.name
+                ));
+            }
+        }
+    }
+}
+
+/// Evaluates rate limiting / keepalive rules and sends a state packet in place
+/// without heap allocation on the hot input path.
+fn send_pad_state(
+    socket: &UdpSocket,
+    pad: &mut TrackedPad,
+    last_seq_by_net_id: &mut [u16; 256],
+    verbose: &AtomicBool,
+    new_state: GamepadState,
+    now: Instant,
+) {
+    let elapsed = now.duration_since(pad.last_sent);
+    let state_changed = new_state != pad.last_state;
+    let buttons_changed = new_state.buttons != pad.last_state.buttons;
+
+    // Button transitions and keepalives always send immediately; analog-only jitter
+    // is rate-limited so noisy sticks cannot flood UDP or wrap the 16-bit sequence number,
+    // while `pending_analog` ensures the latest value flushes promptly at MIN_ANALOG_INTERVAL.
+    let (should_send, pending_analog) =
+        decide_state_send(state_changed, buttons_changed, elapsed);
+    pad.pending_analog = pending_analog;
+
+    if should_send {
+        pad.seq = pad.seq.wrapping_add(1);
+        last_seq_by_net_id[usize::from(pad.net_id)] = pad.seq;
+        let pkt = Packet::encode_state(pad.net_id, pad.seq, new_state);
+        let _ = socket.send(&pkt);
+        // Redundant instant send on button edges so a dropped UDP packet never leaves a button stuck
+        if buttons_changed {
+            let _ = socket.send(&pkt);
+        }
+
+        pad.last_state = new_state;
+        pad.last_sent = now;
+
+        if state_changed {
+            log_verbose(
+                verbose,
+                &format!(
+                    "[TX] pad#{} seq={} btn=0x{:04X} lt={} rt={} L=({},{}) R=({},{})",
+                    pad.net_id,
+                    pad.seq,
+                    new_state.buttons,
+                    new_state.lt,
+                    new_state.rt,
+                    new_state.lx,
+                    new_state.ly,
+                    new_state.rx,
+                    new_state.ry
+                ),
+            );
+        }
+    }
 }
 
 /// Returns `255.255.255.255:port` plus directed subnet broadcast addresses for all active
@@ -343,7 +503,7 @@ fn next_event_filtered(gilrs: &mut Gilrs, mut blocking_timeout: Option<Duration>
 fn log_waiting_hint() {
     #[cfg(target_os = "windows")]
     log_info(
-        "[CLIENT] No XInput controllers detected yet. Waiting... (Tip: for PlayStation or generic DirectInput USB pads on Windows, expose them via DS4Windows, XOutput, or Steam)",
+        "[CLIENT] No controllers detected yet. Waiting for XInput or DirectInput USB/Bluetooth gamepads...",
     );
     #[cfg(target_os = "linux")]
     log_info(
@@ -351,6 +511,39 @@ fn log_waiting_hint() {
     );
     #[cfg(not(any(target_os = "windows", target_os = "linux")))]
     log_info("[CLIENT] No controllers plugged in yet. Waiting for USB/Bluetooth gamepads...");
+}
+
+#[cfg(target_os = "windows")]
+fn register_dinput_devices(
+    di: &mut crate::dinput::DirectInputManager,
+    session: &mut ClientSession<'_>,
+    verb: &str,
+) {
+    let diff = di.enumerate();
+    for removed_guid in diff.removed {
+        session.disconnect_pad(LocalPadKey::DirectInput(removed_guid));
+    }
+    for added in diff.added {
+        let initial_state = match di.poll_device(added.guid) {
+            crate::dinput::PollOutcome::State(s) => s,
+            crate::dinput::PollOutcome::TransientSkip => GamepadState::default(),
+            crate::dinput::PollOutcome::Disconnected => continue,
+        };
+        let detail = match added.profile {
+            Some(ref p) => format!("rumble: no, profile: \"{p}\""),
+            None => "rumble: no, profile: generic".to_string(),
+        };
+        session.register_pad(
+            LocalPadKey::DirectInput(added.guid),
+            PadMeta {
+                name: added.name,
+                backend_tag: DINPUT_TAG,
+                detail: &detail,
+                verb,
+            },
+            initial_state,
+        );
+    }
 }
 
 pub fn run_client(
@@ -373,6 +566,17 @@ pub fn run_client(
         .build()
         .map_err(|e| format!("Failed to initialize gamepad input (gilrs): {e}"))?;
 
+    #[cfg(target_os = "windows")]
+    let mut dinput = match crate::dinput::DirectInputManager::new() {
+        Ok(mgr) => Some(mgr),
+        Err(e) => {
+            log_info(&format!(
+                "[WARN] DirectInput8 unavailable ({e}); continuing with XInput only."
+            ));
+            None
+        }
+    };
+
     let socket = UdpSocket::bind("0.0.0.0:0")?;
     socket
         .connect(server_addr)
@@ -382,44 +586,42 @@ pub fn run_client(
     log_info(&format!("[CLIENT] Streaming gamepads to {server_addr}"));
     log_info("[CLIENT] Keys: [V] toggle verbose logs | [Q] quit");
 
-    let mut tracked: HashMap<GamepadId, TrackedPad> = HashMap::new();
-    let mut last_seq_by_net_id = [0u16; 256];
+    let mut session = ClientSession::new(&socket, &verbose);
     let mut last_server_ack: Option<Instant> = None;
-    let mut first_stream_at: Option<Instant> = None;
     let mut ever_connected = false;
     let mut server_unreachable_warned = false;
     let mut last_mismatch_warn: Option<Instant> = None;
+    #[cfg(target_os = "windows")]
+    let mut last_dinput_enum = Instant::now();
 
-    // Register already connected controllers
+    // Register already connected gilrs (XInput on Windows / evdev on Linux) controllers
     for (gid, gamepad) in gilrs.gamepads() {
-        if let Some(net_id) = next_free_net_id(tracked.values().map(|p| p.net_id)) {
-            let state = read_gamepad_state(&gamepad);
-            let seq = last_seq_by_net_id[usize::from(net_id)].wrapping_add(1);
-            last_seq_by_net_id[usize::from(net_id)] = seq;
-            let pkt = Packet::encode_state(net_id, seq, state);
-            let _ = socket.send(&pkt);
-            first_stream_at.get_or_insert_with(Instant::now);
-            log_info(&format!(
-                "[+] Local pad #{net_id} detected: \"{}\" (rumble: {})",
-                gamepad.name(),
-                if gamepad.is_ff_supported() { "yes" } else { "no" }
-            ));
-            tracked.insert(
-                gid,
-                TrackedPad {
-                    net_id,
-                    seq,
-                    last_state: state,
-                    last_sent: Instant::now(),
-                    pending_analog: false,
-                    last_rumble: RumbleState::default(),
-                    rumble_effect: None,
-                },
-            );
-        }
+        let state = read_gamepad_state(&gamepad);
+        let detail = if gamepad.is_ff_supported() {
+            "rumble: yes"
+        } else {
+            "rumble: no"
+        };
+        session.register_pad(
+            LocalPadKey::Gilrs(gid),
+            PadMeta {
+                name: gamepad.name().to_string(),
+                backend_tag: XINPUT_TAG,
+                detail,
+                verb: "detected",
+            },
+            state,
+        );
     }
 
-    if tracked.is_empty() {
+    // Register already connected DirectInput controllers (excluding XInput duplicates)
+    #[cfg(target_os = "windows")]
+    if let Some(ref mut di) = dinput {
+        register_dinput_devices(di, &mut session, "detected");
+        last_dinput_enum = Instant::now();
+    }
+
+    if session.tracked.is_empty() {
         log_waiting_hint();
     }
 
@@ -433,7 +635,8 @@ pub fn run_client(
         // defective hardware or noisy accelerometers can never starve rumble, keepalives, or quit.
         let loop_now = Instant::now();
         let wait_timeout = compute_event_wait_timeout(
-            tracked
+            session
+                .tracked
                 .values()
                 .filter(|p| p.pending_analog)
                 .map(|p| loop_now.duration_since(p.last_sent)),
@@ -443,45 +646,30 @@ pub fn run_client(
         while let Some(Event { id, event, .. }) = next_ev {
             match event {
                 EventType::Connected => {
-                    if !tracked.contains_key(&id)
-                        && let Some(net_id) = next_free_net_id(tracked.values().map(|p| p.net_id))
-                    {
+                    let key = LocalPadKey::Gilrs(id);
+                    if !session.tracked.contains_key(&key) {
                         let gamepad = gilrs.gamepad(id);
                         let state = read_gamepad_state(&gamepad);
-                        let seq = last_seq_by_net_id[usize::from(net_id)].wrapping_add(1);
-                        last_seq_by_net_id[usize::from(net_id)] = seq;
-                        let pkt = Packet::encode_state(net_id, seq, state);
-                        let _ = socket.send(&pkt);
-                        first_stream_at.get_or_insert_with(Instant::now);
-                        log_info(&format!(
-                            "[+] Local pad #{net_id} connected: \"{}\" (rumble: {})",
-                            gamepad.name(),
-                            if gamepad.is_ff_supported() { "yes" } else { "no" }
-                        ));
-                        tracked.insert(
-                            id,
-                            TrackedPad {
-                                net_id,
-                                seq,
-                                last_state: state,
-                                last_sent: Instant::now(),
-                                pending_analog: false,
-                                last_rumble: RumbleState::default(),
-                                rumble_effect: None,
+                        let detail = if gamepad.is_ff_supported() {
+                            "rumble: yes"
+                        } else {
+                            "rumble: no"
+                        };
+                        let name = gamepad.name().to_string();
+                        session.register_pad(
+                            key,
+                            PadMeta {
+                                name,
+                                backend_tag: XINPUT_TAG,
+                                detail,
+                                verb: "connected",
                             },
+                            state,
                         );
                     }
                 }
                 EventType::Disconnected => {
-                    if let Some(mut pad) = tracked.remove(&id) {
-                        if let Some(effect) = pad.rumble_effect.take() {
-                            let _ = effect.stop();
-                        }
-                        let pkt = Packet::encode_disconnect(pad.net_id);
-                        let _ = socket.send(&pkt);
-                        let _ = socket.send(&pkt);
-                        log_info(&format!("[-] Local pad #{} disconnected", pad.net_id));
-                    }
+                    session.disconnect_pad(LocalPadKey::Gilrs(id));
                 }
                 _ => {
                     dirty_ids.insert(id);
@@ -492,6 +680,15 @@ pub fn run_client(
                 break;
             }
             next_ev = next_event_filtered(&mut gilrs, None);
+        }
+
+        // Periodically re-enumerate DirectInput devices for hot-plugging/unplugging.
+        #[cfg(target_os = "windows")]
+        if let Some(ref mut di) = dinput
+            && last_dinput_enum.elapsed() >= DINPUT_ENUM_INTERVAL
+        {
+            register_dinput_devices(di, &mut session, "connected");
+            last_dinput_enum = Instant::now();
         }
 
         // Drain any incoming rumble/ack packets from the server
@@ -519,14 +716,27 @@ pub fn run_client(
                         }
                         last_server_ack = Some(now);
 
-                        if let Some((&gid, pad)) =
-                            tracked.iter_mut().find(|(_, p)| p.net_id == controller_id)
+                        if let Some((&key, pad)) = session
+                            .tracked
+                            .iter_mut()
+                            .find(|(_, p)| p.net_id == controller_id)
                         {
                             let changed = rumble != pad.last_rumble;
-                            apply_rumble(&mut gilrs, gid, pad, rumble);
+                            match key {
+                                LocalPadKey::Gilrs(gid) => {
+                                    apply_rumble(&mut gilrs, gid, pad, rumble);
+                                }
+                                #[cfg(target_os = "windows")]
+                                LocalPadKey::DirectInput(guid) => {
+                                    pad.last_rumble = rumble;
+                                    if let Some(ref mut di) = dinput {
+                                        di.set_rumble(guid, rumble);
+                                    }
+                                }
+                            }
                             if changed {
                                 log_verbose(
-                                    &verbose,
+                                    session.verbose,
                                     &format!(
                                         "[RUMBLE RX] pad#{controller_id} large={} small={}",
                                         rumble.large, rumble.small
@@ -565,8 +775,8 @@ pub fn run_client(
         let now = Instant::now();
 
         // Warn if we are actively streaming pads but haven't heard back from the server.
-        if !tracked.is_empty() && !server_unreachable_warned {
-            let reference = last_server_ack.or(first_stream_at);
+        if !session.tracked.is_empty() && !server_unreachable_warned {
+            let reference = last_server_ack.or(session.first_stream_at);
             if let Some(ref_time) = reference
                 && now.duration_since(ref_time) >= SERVER_UNREACHABLE_TIMEOUT
             {
@@ -578,90 +788,85 @@ pub fn run_client(
             }
         }
 
-        // Remove any tracked pads that disappeared without emitting a Disconnected event.
-        let silently_gone: Vec<GamepadId> = tracked
+        // Remove any tracked gilrs pads that disappeared without emitting a Disconnected event.
+        let silently_gone: Vec<LocalPadKey> = session
+            .tracked
             .keys()
             .copied()
-            .filter(|&gid| !gilrs.gamepad(gid).is_connected())
+            .filter(|key| match *key {
+                LocalPadKey::Gilrs(gid) => !gilrs.gamepad(gid).is_connected(),
+                #[cfg(target_os = "windows")]
+                LocalPadKey::DirectInput(_) => false,
+            })
             .collect();
-        for gid in silently_gone {
-            if let Some(mut pad) = tracked.remove(&gid) {
-                if let Some(effect) = pad.rumble_effect.take() {
-                    let _ = effect.stop();
+        for key in silently_gone {
+            session.disconnect_pad(key);
+        }
+
+        // Poll tracked controllers across both backends using the shared send state machine.
+        #[cfg(target_os = "windows")]
+        let mut dinput_disconnected: Vec<LocalPadKey> = Vec::new();
+
+        for (&key, pad) in session.tracked.iter_mut() {
+            match key {
+                LocalPadKey::Gilrs(gid) => {
+                    let is_dirty = dirty_ids.contains(&gid) || pad.pending_analog;
+                    let needs_keepalive = now.duration_since(pad.last_sent) >= KEEPALIVE_INTERVAL;
+                    if !is_dirty && !needs_keepalive {
+                        continue;
+                    }
+                    let new_state = read_gamepad_state(&gilrs.gamepad(gid));
+                    send_pad_state(
+                        session.socket,
+                        pad,
+                        &mut session.last_seq_by_net_id,
+                        session.verbose,
+                        new_state,
+                        now,
+                    );
                 }
-                let pkt = Packet::encode_disconnect(pad.net_id);
-                let _ = socket.send(&pkt);
-                let _ = socket.send(&pkt);
-                log_info(&format!("[-] Local pad #{} disconnected", pad.net_id));
+                #[cfg(target_os = "windows")]
+                LocalPadKey::DirectInput(guid) => {
+                    let Some(ref mut di) = dinput else {
+                        continue;
+                    };
+                    match di.poll_device(guid) {
+                        crate::dinput::PollOutcome::State(new_state) => {
+                            send_pad_state(
+                                session.socket,
+                                pad,
+                                &mut session.last_seq_by_net_id,
+                                session.verbose,
+                                new_state,
+                                now,
+                            );
+                        }
+                        crate::dinput::PollOutcome::Disconnected => {
+                            dinput_disconnected.push(key);
+                        }
+                        crate::dinput::PollOutcome::TransientSkip => {}
+                    }
+                }
             }
+        }
+
+        #[cfg(target_os = "windows")]
+        for key in dinput_disconnected {
+            session.disconnect_pad(key);
         }
 
         // Reset heartbeat timestamps while idle with zero controllers so replugging a pad
         // after >3s does not emit a false unreachable warning before the server replies.
-        if tracked.is_empty() {
+        if session.tracked.is_empty() {
             last_server_ack = None;
-            first_stream_at = None;
+            session.first_stream_at = None;
             server_unreachable_warned = false;
-        }
-
-        for (&gid, pad) in tracked.iter_mut() {
-            let gamepad = gilrs.gamepad(gid);
-            let is_dirty = dirty_ids.contains(&gid) || pad.pending_analog;
-            let elapsed = now.duration_since(pad.last_sent);
-            let needs_keepalive = elapsed >= KEEPALIVE_INTERVAL;
-
-            if !is_dirty && !needs_keepalive {
-                continue;
-            }
-
-            let new_state = read_gamepad_state(&gamepad);
-            let state_changed = new_state != pad.last_state;
-            let buttons_changed = new_state.buttons != pad.last_state.buttons;
-
-            // Button transitions and keepalives always send immediately; analog-only jitter
-            // is rate-limited so noisy sticks cannot flood UDP or wrap the 16-bit sequence number,
-            // while `pending_analog` ensures the latest value flushes promptly at MIN_ANALOG_INTERVAL.
-            let (should_send, pending_analog) =
-                decide_state_send(state_changed, buttons_changed, elapsed);
-            pad.pending_analog = pending_analog;
-
-            if should_send {
-                pad.seq = pad.seq.wrapping_add(1);
-                last_seq_by_net_id[usize::from(pad.net_id)] = pad.seq;
-                let pkt = Packet::encode_state(pad.net_id, pad.seq, new_state);
-                let _ = socket.send(&pkt);
-                // Redundant instant send on button edges so a dropped UDP packet never leaves a button stuck
-                if buttons_changed {
-                    let _ = socket.send(&pkt);
-                }
-
-                pad.last_state = new_state;
-                pad.last_sent = now;
-
-                if state_changed {
-                    log_verbose(
-                        &verbose,
-                        &format!(
-                            "[TX] pad#{} seq={} btn=0x{:04X} lt={} rt={} L=({},{}) R=({},{})",
-                            pad.net_id,
-                            pad.seq,
-                            new_state.buttons,
-                            new_state.lt,
-                            new_state.rt,
-                            new_state.lx,
-                            new_state.ly,
-                            new_state.rx,
-                            new_state.ry
-                        ),
-                    );
-                }
-            }
         }
     }
 
     // Stop any active rumble and cleanly unplug all remote virtual controllers on exit
     let mut had_rumble = false;
-    for pad in tracked.values_mut() {
+    for pad in session.tracked.values_mut() {
         if let Some(effect) = pad.rumble_effect.take() {
             let _ = effect.stop();
             had_rumble = true;
