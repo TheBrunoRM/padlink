@@ -19,6 +19,7 @@ const DISCOVERY_WINDOW: Duration = Duration::from_millis(1000);
 const DISCOVERY_SEND_INTERVAL: Duration = Duration::from_millis(250);
 const EVENT_WAIT_TIMEOUT: Duration = Duration::from_millis(5);
 const MAX_EVENTS_PER_TICK: usize = 128;
+const MAX_RX_PACKETS_PER_TICK: usize = 128;
 const RUMBLE_SAFETY_DURATION_MS: u32 = 2500;
 const SERVER_UNREACHABLE_TIMEOUT: Duration = Duration::from_secs(3);
 const WARN_LOG_COOLDOWN: Duration = Duration::from_secs(5);
@@ -346,6 +347,17 @@ fn finite_or_zero(val: f32) -> f32 {
     if val.is_finite() { val } else { 0.0 }
 }
 
+/// Converts a `gilrs` analog axis value (`-1.0..=1.0`, as produced for `Axis::LeftZ` /
+/// `Axis::RightZ`) into a `0.0..=1.0` trigger value. Non-finite values map to `0.0` so
+/// broken drivers never bias triggers to 50%.
+#[inline]
+fn axis_trigger_to_unit(val: f32) -> f32 {
+    if !val.is_finite() {
+        return 0.0;
+    }
+    ((val + 1.0) * 0.5).clamp(0.0, 1.0)
+}
+
 /// Reads the full gamepad state using forward `EvCode -> AxisOrBtn` lookups on the cached state.
 ///
 /// Forward lookup avoids a `gilrs` bug on the Windows XInput backend where `Mapping::default`
@@ -406,8 +418,8 @@ fn read_gamepad_state(gamepad: &Gamepad<'_>) -> GamepadState {
                 Axis::LeftStickY => ly_f = v,
                 Axis::RightStickX => rx_f = v,
                 Axis::RightStickY => ry_f = v,
-                Axis::LeftZ => lt_f = lt_f.max(v),
-                Axis::RightZ => rt_f = rt_f.max(v),
+                Axis::LeftZ => lt_f = lt_f.max(axis_trigger_to_unit(data.value())),
+                Axis::RightZ => rt_f = rt_f.max(axis_trigger_to_unit(data.value())),
                 Axis::DPadX => dpad_x = v,
                 Axis::DPadY => dpad_y = v,
                 _ => {}
@@ -710,8 +722,8 @@ pub fn run_client(
             last_dinput_enum = Instant::now();
         }
 
-        // Drain any incoming rumble/ack packets from the server
-        loop {
+        // Drain a bounded batch of incoming rumble/ack packets from the server
+        for _ in 0..MAX_RX_PACKETS_PER_TICK {
             match socket.recv(&mut rx_buf) {
                 Ok(len) => match Packet::decode_checked(&rx_buf[..len]) {
                     Ok(Packet::Ack) => {
@@ -926,6 +938,18 @@ mod tests {
         assert_eq!(finite_or_zero(f32::NAN), 0.0);
         assert_eq!(finite_or_zero(f32::INFINITY), 0.0);
         assert_eq!(finite_or_zero(f32::NEG_INFINITY), 0.0);
+    }
+
+    #[test]
+    fn axis_trigger_to_unit_maps_signed_range_and_non_finite() {
+        assert_eq!(axis_trigger_to_unit(-1.0), 0.0);
+        assert_eq!(axis_trigger_to_unit(0.0), 0.5);
+        assert_eq!(axis_trigger_to_unit(1.0), 1.0);
+        assert_eq!(axis_trigger_to_unit(-2.0), 0.0);
+        assert_eq!(axis_trigger_to_unit(2.0), 1.0);
+        assert_eq!(axis_trigger_to_unit(f32::NAN), 0.0);
+        assert_eq!(axis_trigger_to_unit(f32::INFINITY), 0.0);
+        assert_eq!(axis_trigger_to_unit(f32::NEG_INFINITY), 0.0);
     }
 
     #[test]
