@@ -24,6 +24,8 @@ const SERVER_UNREACHABLE_TIMEOUT: Duration = Duration::from_secs(3);
 const WARN_LOG_COOLDOWN: Duration = Duration::from_secs(5);
 const RELEASES_URL: &str = "https://github.com/TheBrunoRM/padwarp/releases";
 
+#[cfg(any(target_os = "windows", test))]
+const DINPUT_POLL_INTERVAL: Duration = Duration::from_millis(2);
 #[cfg(target_os = "windows")]
 const DINPUT_ENUM_INTERVAL: Duration = Duration::from_millis(1500);
 #[cfg(target_os = "windows")]
@@ -309,9 +311,13 @@ fn decide_state_send(state_changed: bool, buttons_changed: bool, elapsed: Durati
 }
 
 /// Bounds the event wait timeout so deferred analog updates flush promptly at
-/// `MIN_ANALOG_INTERVAL` even when hardware stops emitting new events.
-fn compute_event_wait_timeout(pending_elapsed: impl IntoIterator<Item = Duration>) -> Option<Duration> {
-    let mut timeout = EVENT_WAIT_TIMEOUT;
+/// `MIN_ANALOG_INTERVAL` (and polled DirectInput pads stay responsive at `base_timeout`)
+/// even when hardware stops emitting gilrs events.
+fn compute_event_wait_timeout(
+    base_timeout: Duration,
+    pending_elapsed: impl IntoIterator<Item = Duration>,
+) -> Option<Duration> {
+    let mut timeout = base_timeout;
     for elapsed in pending_elapsed {
         timeout = timeout.min(MIN_ANALOG_INTERVAL.saturating_sub(elapsed));
     }
@@ -634,7 +640,20 @@ pub fn run_client(
         // avoiding Windows' 15.6 ms thread::sleep granularity), then drain a bounded batch so
         // defective hardware or noisy accelerometers can never starve rumble, keepalives, or quit.
         let loop_now = Instant::now();
+        #[cfg(target_os = "windows")]
+        let base_timeout = if session
+            .tracked
+            .keys()
+            .any(|k| matches!(k, LocalPadKey::DirectInput(_)))
+        {
+            DINPUT_POLL_INTERVAL
+        } else {
+            EVENT_WAIT_TIMEOUT
+        };
+        #[cfg(not(target_os = "windows"))]
+        let base_timeout = EVENT_WAIT_TIMEOUT;
         let wait_timeout = compute_event_wait_timeout(
+            base_timeout,
             session
                 .tracked
                 .values()
@@ -844,7 +863,9 @@ pub fn run_client(
                         crate::dinput::PollOutcome::Disconnected => {
                             dinput_disconnected.push(key);
                         }
-                        crate::dinput::PollOutcome::TransientSkip => {}
+                        crate::dinput::PollOutcome::TransientSkip => {
+                            pad.pending_analog = false;
+                        }
                     }
                 }
             }
@@ -937,17 +958,28 @@ mod tests {
 
     #[test]
     fn compute_event_wait_timeout_caps_wait_for_pending_analog() {
-        assert_eq!(compute_event_wait_timeout([]), Some(EVENT_WAIT_TIMEOUT));
         assert_eq!(
-            compute_event_wait_timeout([Duration::from_micros(500)]),
+            compute_event_wait_timeout(EVENT_WAIT_TIMEOUT, []),
+            Some(EVENT_WAIT_TIMEOUT)
+        );
+        assert_eq!(
+            compute_event_wait_timeout(DINPUT_POLL_INTERVAL, []),
+            Some(DINPUT_POLL_INTERVAL)
+        );
+        assert_eq!(
+            compute_event_wait_timeout(EVENT_WAIT_TIMEOUT, [Duration::from_micros(500)]),
             Some(MIN_ANALOG_INTERVAL - Duration::from_micros(500))
         );
         assert_eq!(
-            compute_event_wait_timeout([MIN_ANALOG_INTERVAL]),
+            compute_event_wait_timeout(DINPUT_POLL_INTERVAL, [Duration::from_micros(500)]),
+            Some(MIN_ANALOG_INTERVAL - Duration::from_micros(500))
+        );
+        assert_eq!(
+            compute_event_wait_timeout(EVENT_WAIT_TIMEOUT, [MIN_ANALOG_INTERVAL]),
             None
         );
         assert_eq!(
-            compute_event_wait_timeout([Duration::from_millis(10)]),
+            compute_event_wait_timeout(EVENT_WAIT_TIMEOUT, [Duration::from_millis(10)]),
             None
         );
     }
