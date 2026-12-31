@@ -70,14 +70,14 @@ A common couch-gaming headache: your gaming PC is in another room streaming via 
 - **Single executable** for Server and Client — double-click interactive key selector (`[S]` / `[C]`) or CLI flags.
 - **Zero-config LAN auto-discovery** via multi-interface UDP broadcast (handles Windows machines with Wi-Fi + Ethernet + WSL2 + Docker + VPNs). Auto-connects when 1 server is found; interactive picker if multiple respond; manual IPv4/hostname fallback.
 - **Low-latency 20-byte UDP protocol** with `u16` wraparound sequence numbers, instant double-sent button transitions, raw analog passthrough (no double deadzone), and bounded event draining so defective/noisy hardware cannot stall the loop.
-- **Bidirectional rumble (Force Feedback)** from host games back to client controllers (`ViGEmBus` / `uinput` FF → `gilrs` FF), with keepalive refresh and safety timeout so motors never get stuck.
+- **Bidirectional rumble (Force Feedback)** from host games back to client controllers (`ViGEmBus` / `uinput` FF → native `XInputSetState` on Windows, `gilrs` FF on Linux), with keepalive refresh and safety timeout so motors never get stuck.
 - **Production fail-safes:**
   - Server **neutralizes sticks & buttons after 600 ms** of silence so Wi-Fi hiccups never leave your character running off a cliff, while keeping the Xbox 360 slot alive for 5 s.
   - Client detects server unreachability via periodic ACKs and warns if firewall/IP is blocking traffic.
   - Auto-recovers broken virtual pads and checks `PROTOCOL_VERSION` compatibility offline with a clear warning.
   - Clean shutdown on `[Q]`, `Ctrl+C`, `SIGTERM`, and Windows console `[X]` close (stops rumble and unplugs virtual pads).
   - Panic hook restores terminal state and pauses in interactive mode so errors stay readable on Windows double-click.
-- **Background-friendly Windows client:** natively supports both XInput and DirectInput8 (`DISCL_BACKGROUND | DISCL_NONEXCLUSIVE`) with zero external DLLs, so controllers keep streaming even when `padwarp.exe` is minimized or behind another window.
+- **Low-latency native Windows client:** uses native Win32 XInput (`XInputGetStateEx` with Guide button support, instant rumble, and up to 1000 Hz polling) alongside DirectInput8 (`DISCL_BACKGROUND | DISCL_NONEXCLUSIVE`) with zero external DLLs, so controllers keep streaming even when `padwarp.exe` is minimized or behind another window. Linux uses event-driven `evdev`/`gilrs`.
 - **Live `[V]` verbose toggle** to inspect packets/inputs on the fly without restarting.
 
 ---
