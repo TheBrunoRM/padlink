@@ -51,6 +51,20 @@ mod backend {
 
     impl VirtualPadBus {
         pub fn connect() -> Result<Self, PadError> {
+            // Probe /dev/uinput upfront so permission or missing-module issues fail immediately
+            // with actionable instructions instead of repeating on every incoming client packet.
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open("/dev/uinput")
+                .map_err(|e| match e.kind() {
+                    io::ErrorKind::NotFound => PadError::new(
+                        "/dev/uinput not found. Load the kernel module with: sudo modprobe uinput",
+                    ),
+                    io::ErrorKind::PermissionDenied => PadError::new(
+                        "Permission denied opening /dev/uinput. Add your user to the 'input' group (sudo usermod -aG input $USER, then re-login) and ensure a udev rule grants group write access (e.g. KERNEL==\"uinput\", MODE=\"0660\", GROUP=\"input\").",
+                    ),
+                    _ => PadError::new(format!("Could not open /dev/uinput: {e}")),
+                })?;
             Ok(Self)
         }
 
@@ -249,7 +263,7 @@ mod backend {
         X360Notification, X360Report, Xbox360,
     };
 
-    const READY_WAIT_TIMEOUT: Duration = Duration::from_millis(500);
+    const READY_WAIT_TIMEOUT: Duration = Duration::from_millis(150);
 
     pub struct VirtualPadBus {
         client: Client,
@@ -262,7 +276,7 @@ mod backend {
                 .connect()
                 .map_err(|e| {
                     PadError::new(format!(
-                        "Could not connect to ViGEmBus ({e}). Make sure ViGEmBus driver is installed."
+                        "Could not connect to ViGEmBus ({e}). Install ViGEmBus from https://github.com/nefarius/ViGEmBus/releases (or install Sunshine, which includes it)."
                     ))
                 })?;
             Ok(Self { client })

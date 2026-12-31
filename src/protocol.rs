@@ -1,4 +1,4 @@
-pub const MAGIC: [u8; 4] = *b"PLNK";
+pub const MAGIC: [u8; 4] = *b"PWRP";
 pub const PROTOCOL_VERSION: u8 = 1;
 pub const DEFAULT_PORT: u16 = 42069;
 
@@ -7,9 +7,11 @@ pub const MSG_OFFER: u8 = 0x02;
 pub const MSG_STATE: u8 = 0x03;
 pub const MSG_DISCONNECT: u8 = 0x04;
 pub const MSG_RUMBLE: u8 = 0x05;
+pub const MSG_ACK: u8 = 0x06;
 
 pub const STATE_PACKET_LEN: usize = 20;
 pub const RUMBLE_PACKET_LEN: usize = 8;
+pub const ACK_PACKET_LEN: usize = 6;
 
 // Standard Xbox 360 button bitmask
 pub const BTN_A: u16 = 1 << 0;
@@ -65,6 +67,13 @@ pub enum Packet {
         controller_id: u8,
         rumble: RumbleState,
     },
+    Ack,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DecodeError {
+    Invalid,
+    VersionMismatch { found: u8 },
 }
 
 /// Returns `true` if `incoming` is strictly newer than `last` in 16-bit modular sequence space.
@@ -74,6 +83,17 @@ pub enum Packet {
 pub fn is_newer_seq(incoming: u16, last: u16) -> bool {
     let diff = incoming.wrapping_sub(last);
     diff != 0 && diff < (u16::MAX / 2)
+}
+
+fn truncate_utf8(s: &str, max_bytes: usize) -> &[u8] {
+    if s.len() <= max_bytes {
+        return s.as_bytes();
+    }
+    let mut end = max_bytes;
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s.as_bytes()[..end]
 }
 
 impl Packet {
@@ -89,14 +109,14 @@ impl Packet {
     }
 
     pub fn encode_offer(hostname: &str) -> Vec<u8> {
-        let name_bytes = hostname.as_bytes();
-        let len = name_bytes.len().min(64);
+        let name_bytes = truncate_utf8(hostname, 64);
+        let len = name_bytes.len();
         let mut buf = Vec::with_capacity(7 + len);
         buf.extend_from_slice(&MAGIC);
         buf.push(MSG_OFFER);
         buf.push(PROTOCOL_VERSION);
         buf.push(len as u8);
-        buf.extend_from_slice(&name_bytes[..len]);
+        buf.extend_from_slice(name_bytes);
         buf
     }
 
@@ -143,32 +163,47 @@ impl Packet {
         ]
     }
 
-    pub fn decode(buf: &[u8]) -> Option<Self> {
+    #[inline]
+    pub fn encode_ack() -> [u8; ACK_PACKET_LEN] {
+        [
+            MAGIC[0],
+            MAGIC[1],
+            MAGIC[2],
+            MAGIC[3],
+            MSG_ACK,
+            PROTOCOL_VERSION,
+        ]
+    }
+
+    pub fn decode_checked(buf: &[u8]) -> Result<Self, DecodeError> {
         if buf.len() < 6 || buf[0..4] != MAGIC {
-            return None;
+            return Err(DecodeError::Invalid);
         }
         match buf[4] {
             MSG_DISCOVER => {
                 if buf[5] == PROTOCOL_VERSION {
-                    Some(Self::Discover)
+                    Ok(Self::Discover)
                 } else {
-                    None
+                    Err(DecodeError::VersionMismatch { found: buf[5] })
                 }
             }
             MSG_OFFER => {
-                if buf.len() < 7 || buf[5] != PROTOCOL_VERSION {
-                    return None;
+                if buf.len() < 7 {
+                    return Err(DecodeError::Invalid);
+                }
+                if buf[5] != PROTOCOL_VERSION {
+                    return Err(DecodeError::VersionMismatch { found: buf[5] });
                 }
                 let len = buf[6] as usize;
                 if buf.len() < 7 + len {
-                    return None;
+                    return Err(DecodeError::Invalid);
                 }
                 let hostname = String::from_utf8_lossy(&buf[7..7 + len]).into_owned();
-                Some(Self::Offer { hostname })
+                Ok(Self::Offer { hostname })
             }
             MSG_STATE => {
                 if buf.len() < STATE_PACKET_LEN {
-                    return None;
+                    return Err(DecodeError::Invalid);
                 }
                 let controller_id = buf[5];
                 let seq = u16::from_le_bytes([buf[6], buf[7]]);
@@ -179,7 +214,7 @@ impl Packet {
                 let ly = i16::from_le_bytes([buf[14], buf[15]]);
                 let rx = i16::from_le_bytes([buf[16], buf[17]]);
                 let ry = i16::from_le_bytes([buf[18], buf[19]]);
-                Some(Self::State {
+                Ok(Self::State {
                     controller_id,
                     seq,
                     state: GamepadState {
@@ -193,14 +228,14 @@ impl Packet {
                     },
                 })
             }
-            MSG_DISCONNECT => Some(Self::Disconnect {
+            MSG_DISCONNECT => Ok(Self::Disconnect {
                 controller_id: buf[5],
             }),
             MSG_RUMBLE => {
                 if buf.len() < RUMBLE_PACKET_LEN {
-                    return None;
+                    return Err(DecodeError::Invalid);
                 }
-                Some(Self::Rumble {
+                Ok(Self::Rumble {
                     controller_id: buf[5],
                     rumble: RumbleState {
                         large: buf[6],
@@ -208,8 +243,20 @@ impl Packet {
                     },
                 })
             }
-            _ => None,
+            MSG_ACK => {
+                if buf[5] == PROTOCOL_VERSION {
+                    Ok(Self::Ack)
+                } else {
+                    Err(DecodeError::VersionMismatch { found: buf[5] })
+                }
+            }
+            _ => Err(DecodeError::Invalid),
         }
+    }
+
+    #[cfg(test)]
+    pub fn decode(buf: &[u8]) -> Option<Self> {
+        Self::decode_checked(buf).ok()
     }
 }
 
@@ -241,8 +288,11 @@ mod tests {
     }
 
     #[test]
-    fn roundtrip_control_and_rumble_packets() {
-        assert_eq!(Packet::decode(&Packet::encode_discover()), Some(Packet::Discover));
+    fn roundtrip_control_rumble_and_ack_packets() {
+        assert_eq!(
+            Packet::decode(&Packet::encode_discover()),
+            Some(Packet::Discover)
+        );
         assert_eq!(
             Packet::decode(&Packet::encode_offer("desktop-5700x")),
             Some(Packet::Offer {
@@ -266,6 +316,44 @@ mod tests {
                 rumble,
             })
         );
+        let abytes = Packet::encode_ack();
+        assert_eq!(abytes.len(), ACK_PACKET_LEN);
+        assert_eq!(Packet::decode(&abytes), Some(Packet::Ack));
+    }
+
+    #[test]
+    fn detects_version_mismatch() {
+        let bad_discover = [MAGIC[0], MAGIC[1], MAGIC[2], MAGIC[3], MSG_DISCOVER, 99];
+        assert_eq!(
+            Packet::decode_checked(&bad_discover),
+            Err(DecodeError::VersionMismatch { found: 99 })
+        );
+
+        let bad_offer = [MAGIC[0], MAGIC[1], MAGIC[2], MAGIC[3], MSG_OFFER, 2, 0];
+        assert_eq!(
+            Packet::decode_checked(&bad_offer),
+            Err(DecodeError::VersionMismatch { found: 2 })
+        );
+
+        let bad_ack = [MAGIC[0], MAGIC[1], MAGIC[2], MAGIC[3], MSG_ACK, 3];
+        assert_eq!(
+            Packet::decode_checked(&bad_ack),
+            Err(DecodeError::VersionMismatch { found: 3 })
+        );
+    }
+
+    #[test]
+    fn truncates_offer_hostname_on_utf8_boundary() {
+        // 30 x 'é' (2 bytes each = 60 bytes) + 1 x 'é' = 62, plus "🎮" (4 bytes) = 66 bytes.
+        let mut long_name = "é".repeat(31);
+        long_name.push('🎮');
+        let encoded = Packet::encode_offer(&long_name);
+        let decoded = Packet::decode(&encoded).expect("valid offer packet");
+        let Packet::Offer { hostname } = decoded else {
+            panic!("expected offer");
+        };
+        assert_eq!(hostname, "é".repeat(31));
+        assert!(hostname.len() <= 64);
     }
 
     #[test]
@@ -280,8 +368,10 @@ mod tests {
 
     #[test]
     fn rejects_invalid_packets() {
-        assert_eq!(Packet::decode(b"NOPE\x01\x01"), None);
-        assert_eq!(Packet::decode(b"PLNK\x03\x00"), None);
-        assert_eq!(Packet::decode(b"PLNK\x05\x00"), None); // truncated rumble
+        assert_eq!(Packet::decode_checked(b"NOPE\x01\x01"), Err(DecodeError::Invalid));
+        assert_eq!(Packet::decode_checked(b"PLNK\x01\x01"), Err(DecodeError::Invalid));
+        assert_eq!(Packet::decode_checked(b"PWRP\x03\x00"), Err(DecodeError::Invalid));
+        assert_eq!(Packet::decode_checked(b"PWRP\x05\x00"), Err(DecodeError::Invalid));
+        assert_eq!(Packet::decode_checked(b"PWRP\x06"), Err(DecodeError::Invalid));
     }
 }

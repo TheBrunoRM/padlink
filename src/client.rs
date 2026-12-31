@@ -14,10 +14,15 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 const KEEPALIVE_INTERVAL: Duration = Duration::from_millis(40);
+const MIN_ANALOG_INTERVAL: Duration = Duration::from_millis(2);
 const DISCOVERY_WINDOW: Duration = Duration::from_millis(1000);
 const DISCOVERY_SEND_INTERVAL: Duration = Duration::from_millis(250);
 const EVENT_WAIT_TIMEOUT: Duration = Duration::from_millis(5);
+const MAX_EVENTS_PER_TICK: usize = 128;
 const RUMBLE_SAFETY_DURATION_MS: u32 = 2500;
+const SERVER_UNREACHABLE_TIMEOUT: Duration = Duration::from_secs(3);
+const WARN_LOG_COOLDOWN: Duration = Duration::from_secs(5);
+const RELEASES_URL: &str = "https://github.com/TheBrunoRM/padwarp/releases";
 
 #[derive(Debug, Clone)]
 pub struct DiscoveredServer {
@@ -78,6 +83,7 @@ pub fn discover_servers(port: u16) -> io::Result<Vec<DiscoveredServer>> {
     let discover_pkt = Packet::encode_discover();
 
     let mut seen = HashSet::new();
+    let mut mismatch_warned = HashSet::new();
     let mut found = Vec::new();
     let start = Instant::now();
     let mut last_send = Instant::now() - DISCOVERY_SEND_INTERVAL;
@@ -92,16 +98,22 @@ pub fn discover_servers(port: u16) -> io::Result<Vec<DiscoveredServer>> {
         }
 
         match socket.recv_from(&mut buf) {
-            Ok((len, src)) => {
-                if let Some(Packet::Offer { hostname }) = Packet::decode(&buf[..len])
-                    && seen.insert(src)
-                {
+            Ok((len, src)) => match Packet::decode_checked(&buf[..len]) {
+                Ok(Packet::Offer { hostname }) if seen.insert(src) => {
                     found.push(DiscoveredServer {
                         addr: src,
                         hostname,
                     });
                 }
-            }
+                Err(DecodeError::VersionMismatch { found: server_ver })
+                    if mismatch_warned.insert(src) =>
+                {
+                    log_info(&format!(
+                        "[WARN] Server at {src} uses protocol v{server_ver}, but this client uses v{PROTOCOL_VERSION}. Update both machines from {RELEASES_URL}"
+                    ));
+                }
+                _ => {}
+            },
             Err(e)
                 if matches!(
                     e.kind(),
@@ -123,12 +135,20 @@ fn next_free_net_id(tracked: &HashMap<GamepadId, TrackedPad>) -> Option<u8> {
 
 #[inline]
 fn f32_to_i16(val: f32) -> i16 {
+    if !val.is_finite() {
+        return 0;
+    }
     let clamped = val.clamp(-1.0, 1.0);
     if clamped >= 0.0 {
         (clamped * 32767.0).round() as i16
     } else {
         (clamped * 32768.0).round() as i16
     }
+}
+
+#[inline]
+fn finite_or_zero(val: f32) -> f32 {
+    if val.is_finite() { val } else { 0.0 }
 }
 
 /// Reads the full gamepad state using forward `EvCode -> AxisOrBtn` lookups on the cached state.
@@ -151,8 +171,8 @@ fn read_gamepad_state(gamepad: &Gamepad<'_>) -> GamepadState {
     for (code, data) in gamepad.state().buttons() {
         if let Some(AxisOrBtn::Btn(btn)) = gamepad.axis_or_btn_name(code) {
             match btn {
-                Button::LeftTrigger2 => lt_f = lt_f.max(data.value()),
-                Button::RightTrigger2 => rt_f = rt_f.max(data.value()),
+                Button::LeftTrigger2 => lt_f = lt_f.max(finite_or_zero(data.value())),
+                Button::RightTrigger2 => rt_f = rt_f.max(finite_or_zero(data.value())),
                 _ if data.is_pressed() => match btn {
                     Button::South => buttons |= BTN_A,
                     Button::East => buttons |= BTN_B,
@@ -185,7 +205,7 @@ fn read_gamepad_state(gamepad: &Gamepad<'_>) -> GamepadState {
 
     for (code, data) in gamepad.state().axes() {
         if let Some(AxisOrBtn::Axis(axis)) = gamepad.axis_or_btn_name(code) {
-            let v = data.value();
+            let v = finite_or_zero(data.value());
             match axis {
                 Axis::LeftStickX => lx_f = v,
                 Axis::LeftStickY => ly_f = v,
@@ -288,11 +308,31 @@ fn next_event_filtered(gilrs: &mut Gilrs, blocking_timeout: Option<Duration>) ->
     Some(ev)
 }
 
+fn log_waiting_hint() {
+    #[cfg(target_os = "windows")]
+    log_info(
+        "[CLIENT] No XInput controllers detected yet. Waiting... (Tip: for PlayStation or generic DirectInput USB pads on Windows, expose them via DS4Windows, XOutput, or Steam)",
+    );
+    #[cfg(target_os = "linux")]
+    log_info(
+        "[CLIENT] No controllers plugged in yet. Waiting for USB/Bluetooth gamepads... (Tip: ensure read access to /dev/input/event*)",
+    );
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+    log_info("[CLIENT] No controllers plugged in yet. Waiting for USB/Bluetooth gamepads...");
+}
+
 pub fn run_client(
     server_addr: SocketAddr,
     running: Arc<AtomicBool>,
     verbose: Arc<AtomicBool>,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    if !server_addr.is_ipv4() {
+        return Err(format!(
+            "IPv6 address {server_addr} is not supported yet. Please specify an IPv4 address or hostname."
+        )
+        .into());
+    }
+
     // Disable gilrs's default deadzone (~25% on XInput sticks) and jitter filters so raw analog
     // inputs reach the host PC untouched; we keep only `axis_dpad_to_button`.
     let mut gilrs = GilrsBuilder::new()
@@ -302,7 +342,9 @@ pub fn run_client(
         .map_err(|e| format!("Failed to initialize gamepad input (gilrs): {e}"))?;
 
     let socket = UdpSocket::bind("0.0.0.0:0")?;
-    socket.connect(server_addr)?;
+    socket
+        .connect(server_addr)
+        .map_err(|e| format!("Failed to connect UDP socket to {server_addr}: {e}"))?;
     socket.set_nonblocking(true)?;
 
     log_info(&format!("[CLIENT] Streaming gamepads to {server_addr}"));
@@ -310,6 +352,10 @@ pub fn run_client(
 
     let mut tracked: HashMap<GamepadId, TrackedPad> = HashMap::new();
     let mut last_seq_by_net_id = [0u16; 256];
+    let mut last_server_ack: Option<Instant> = None;
+    let mut first_stream_at: Option<Instant> = None;
+    let mut server_unreachable_warned = false;
+    let mut last_mismatch_warn: Option<Instant> = None;
 
     // Register already connected controllers
     for (gid, gamepad) in gilrs.gamepads() {
@@ -319,6 +365,7 @@ pub fn run_client(
             last_seq_by_net_id[usize::from(net_id)] = seq;
             let pkt = Packet::encode_state(net_id, seq, state);
             let _ = socket.send(&pkt);
+            first_stream_at.get_or_insert_with(Instant::now);
             log_info(&format!(
                 "[+] Local pad #{net_id} detected: \"{}\" (rumble: {})",
                 gamepad.name(),
@@ -339,7 +386,7 @@ pub fn run_client(
     }
 
     if tracked.is_empty() {
-        log_info("[CLIENT] No controllers plugged in yet. Waiting for USB/Bluetooth gamepads...");
+        log_waiting_hint();
     }
 
     let mut rx_buf = [0u8; 64];
@@ -348,8 +395,10 @@ pub fn run_client(
         let mut dirty_ids: HashSet<GamepadId> = HashSet::new();
 
         // Block briefly waiting for the first input event (wakes instantly on event arrival,
-        // avoiding Windows' 15.6 ms thread::sleep granularity), then drain all queued events.
+        // avoiding Windows' 15.6 ms thread::sleep granularity), then drain a bounded batch so
+        // defective hardware or noisy accelerometers can never starve rumble, keepalives, or quit.
         let mut next_ev = next_event_filtered(&mut gilrs, Some(EVENT_WAIT_TIMEOUT));
+        let mut events_this_tick = 0usize;
         while let Some(Event { id, event, .. }) = next_ev {
             match event {
                 EventType::Connected => {
@@ -362,6 +411,7 @@ pub fn run_client(
                         last_seq_by_net_id[usize::from(net_id)] = seq;
                         let pkt = Packet::encode_state(net_id, seq, state);
                         let _ = socket.send(&pkt);
+                        first_stream_at.get_or_insert_with(Instant::now);
                         log_info(&format!(
                             "[+] Local pad #{net_id} connected: \"{}\" (rumble: {})",
                             gamepad.name(),
@@ -395,44 +445,119 @@ pub fn run_client(
                     dirty_ids.insert(id);
                 }
             }
+            events_this_tick += 1;
+            if events_this_tick >= MAX_EVENTS_PER_TICK {
+                break;
+            }
             next_ev = next_event_filtered(&mut gilrs, None);
         }
 
-        // Drain any incoming rumble packets from the server
+        // Drain any incoming rumble/ack packets from the server
         loop {
             match socket.recv(&mut rx_buf) {
-                Ok(len) => {
-                    if let Some(Packet::Rumble {
-                        controller_id,
-                        rumble,
-                    }) = Packet::decode(&rx_buf[..len])
-                        && let Some((&gid, pad)) =
-                            tracked.iter_mut().find(|(_, p)| p.net_id == controller_id)
-                    {
-                        let changed = rumble != pad.last_rumble;
-                        apply_rumble(&mut gilrs, gid, pad, rumble);
-                        if changed {
-                            log_verbose(
-                                &verbose,
-                                &format!(
-                                    "[RUMBLE RX] pad#{controller_id} large={} small={}",
-                                    rumble.large, rumble.small
-                                ),
-                            );
+                Ok(len) => match Packet::decode_checked(&rx_buf[..len]) {
+                    Ok(Packet::Ack) => {
+                        let now = Instant::now();
+                        let was_first = last_server_ack.is_none();
+                        last_server_ack = Some(now);
+                        if was_first || server_unreachable_warned {
+                            server_unreachable_warned = false;
+                            log_info(&format!("[CLIENT] Connected to server {server_addr}"));
                         }
                     }
+                    Ok(Packet::Rumble {
+                        controller_id,
+                        rumble,
+                    }) => {
+                        let now = Instant::now();
+                        if last_server_ack.is_none() || server_unreachable_warned {
+                            server_unreachable_warned = false;
+                            log_info(&format!("[CLIENT] Connected to server {server_addr}"));
+                        }
+                        last_server_ack = Some(now);
+
+                        if let Some((&gid, pad)) =
+                            tracked.iter_mut().find(|(_, p)| p.net_id == controller_id)
+                        {
+                            let changed = rumble != pad.last_rumble;
+                            apply_rumble(&mut gilrs, gid, pad, rumble);
+                            if changed {
+                                log_verbose(
+                                    &verbose,
+                                    &format!(
+                                        "[RUMBLE RX] pad#{controller_id} large={} small={}",
+                                        rumble.large, rumble.small
+                                    ),
+                                );
+                            }
+                        }
+                    }
+                    Err(DecodeError::VersionMismatch { found }) => {
+                        let now = Instant::now();
+                        if last_mismatch_warn
+                            .is_none_or(|t| now.duration_since(t) >= WARN_LOG_COOLDOWN)
+                        {
+                            last_mismatch_warn = Some(now);
+                            log_info(&format!(
+                                "[WARN] Server uses protocol v{found}, but this client uses v{PROTOCOL_VERSION}. Update both machines from {RELEASES_URL}"
+                            ));
+                        }
+                    }
+                    _ => {}
+                },
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::WouldBlock
+                            | io::ErrorKind::TimedOut
+                            | io::ErrorKind::ConnectionReset
+                    ) =>
+                {
+                    break;
                 }
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
                 Err(_) => break,
             }
         }
 
         let now = Instant::now();
 
+        // Warn if we are actively streaming pads but haven't heard back from the server.
+        if !tracked.is_empty() && !server_unreachable_warned {
+            let reference = last_server_ack.or(first_stream_at);
+            if let Some(ref_time) = reference
+                && now.duration_since(ref_time) >= SERVER_UNREACHABLE_TIMEOUT
+            {
+                server_unreachable_warned = true;
+                log_info(&format!(
+                    "[WARN] No response from server {server_addr} — verify the server is running and UDP port {} is allowed in firewall.",
+                    server_addr.port()
+                ));
+            }
+        }
+
+        // Remove any tracked pads that disappeared without emitting a Disconnected event.
+        let silently_gone: Vec<GamepadId> = tracked
+            .keys()
+            .copied()
+            .filter(|&gid| !gilrs.gamepad(gid).is_connected())
+            .collect();
+        for gid in silently_gone {
+            if let Some(mut pad) = tracked.remove(&gid) {
+                if let Some(effect) = pad.rumble_effect.take() {
+                    let _ = effect.stop();
+                }
+                let pkt = Packet::encode_disconnect(pad.net_id);
+                let _ = socket.send(&pkt);
+                let _ = socket.send(&pkt);
+                log_info(&format!("[-] Local pad #{} disconnected", pad.net_id));
+            }
+        }
+
         for (&gid, pad) in tracked.iter_mut() {
             let gamepad = gilrs.gamepad(gid);
             let is_dirty = dirty_ids.contains(&gid);
-            let needs_keepalive = now.duration_since(pad.last_sent) >= KEEPALIVE_INTERVAL;
+            let elapsed = now.duration_since(pad.last_sent);
+            let needs_keepalive = elapsed >= KEEPALIVE_INTERVAL;
 
             if !is_dirty && !needs_keepalive {
                 continue;
@@ -440,9 +565,15 @@ pub fn run_client(
 
             let new_state = read_gamepad_state(&gamepad);
             let state_changed = new_state != pad.last_state;
+            let buttons_changed = new_state.buttons != pad.last_state.buttons;
 
-            if state_changed || needs_keepalive {
-                let buttons_changed = new_state.buttons != pad.last_state.buttons;
+            // Button transitions and keepalives always send immediately; analog-only jitter
+            // is rate-limited so noisy sticks cannot flood UDP or wrap the 16-bit sequence number.
+            let should_send = buttons_changed
+                || needs_keepalive
+                || (state_changed && elapsed >= MIN_ANALOG_INTERVAL);
+
+            if should_send {
                 pad.seq = pad.seq.wrapping_add(1);
                 last_seq_by_net_id[usize::from(pad.net_id)] = pad.seq;
                 let pkt = Packet::encode_state(pad.net_id, pad.seq, new_state);

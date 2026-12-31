@@ -16,9 +16,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::Duration;
 
+static INTERACTIVE_SESSION: AtomicBool = AtomicBool::new(false);
+
 #[derive(Parser, Debug)]
 #[command(
-    name = "padlink",
+    name = "padwarp",
     version,
     about = "Lightweight single-binary UDP gamepad forwarder for LAN"
 )]
@@ -31,12 +33,17 @@ struct Cli {
     #[arg(short = 'c', long = "client", conflicts_with = "server")]
     client: bool,
 
-    /// Target server IP address or hostname in client mode (skips LAN auto-discovery)
+    /// Target server IPv4 address or hostname in client mode (skips LAN auto-discovery)
     #[arg(short = 'H', long = "host")]
     host: Option<String>,
 
-    /// UDP port to use for discovery and input streaming
-    #[arg(short = 'p', long = "port", default_value_t = DEFAULT_PORT)]
+    /// UDP port to use for discovery and input streaming (1-65535)
+    #[arg(
+        short = 'p',
+        long = "port",
+        default_value_t = DEFAULT_PORT,
+        value_parser = clap::value_parser!(u16).range(1..)
+    )]
     port: u16,
 
     /// Start with verbose packet logging enabled (can also toggle live with [V])
@@ -90,10 +97,22 @@ fn wait_for_exit_key() {
 fn parse_host_addr(host: &str, default_port: u16) -> io::Result<SocketAddr> {
     let trimmed = host.trim();
     if let Ok(addr) = trimmed.parse::<SocketAddr>() {
-        return Ok(addr);
+        if addr.is_ipv4() {
+            return Ok(addr);
+        }
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("IPv6 address \"{trimmed}\" is not supported yet; please use an IPv4 address."),
+        ));
     }
     if let Ok(ip) = trimmed.parse::<IpAddr>() {
-        return Ok(SocketAddr::new(ip, default_port));
+        if ip.is_ipv4() {
+            return Ok(SocketAddr::new(ip, default_port));
+        }
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("IPv6 address \"{trimmed}\" is not supported yet; please use an IPv4 address."),
+        ));
     }
     let resolved: Vec<SocketAddr> = if trimmed.contains(':') {
         trimmed.to_socket_addrs()?.collect()
@@ -101,20 +120,20 @@ fn parse_host_addr(host: &str, default_port: u16) -> io::Result<SocketAddr> {
         (trimmed, default_port).to_socket_addrs()?.collect()
     };
     resolved
-        .iter()
-        .copied()
+        .into_iter()
         .find(SocketAddr::is_ipv4)
-        .or_else(|| resolved.into_iter().next())
         .ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::InvalidInput,
-                format!("Could not resolve host \"{trimmed}\""),
+                format!(
+                    "Could not resolve \"{trimmed}\" to an IPv4 address (IPv6 is not supported yet)."
+                ),
             )
         })
 }
 
 fn prompt_mode() -> io::Result<Option<Mode>> {
-    log_info("=== padlink ===");
+    log_info(&format!("=== padwarp v{} ===", env!("CARGO_PKG_VERSION")));
     log_info("Select mode: [S] Server (host PC)  |  [C] Client (controllers PC)  |  [Q] Quit");
 
     let _guard = RawModeGuard::enter()?;
@@ -134,19 +153,20 @@ fn prompt_mode() -> io::Result<Option<Mode>> {
 }
 
 fn prompt_manual_ip(port: u16) -> io::Result<Option<SocketAddr>> {
-    print!("Enter server IP or hostname (e.g. 192.168.1.50): ");
-    io::stdout().flush()?;
-    let mut input = String::new();
-    io::stdin().read_line(&mut input)?;
-    let trimmed = input.trim();
-    if trimmed.is_empty() {
-        return Ok(None);
-    }
-    match parse_host_addr(trimmed, port) {
-        Ok(addr) => Ok(Some(addr)),
-        Err(e) => {
-            println!("Invalid host \"{trimmed}\": {e}");
-            Ok(None)
+    loop {
+        print!("Enter server IPv4 or hostname (empty to go back): ");
+        io::stdout().flush()?;
+        let mut input = String::new();
+        io::stdin().read_line(&mut input)?;
+        let trimmed = input.trim();
+        if trimmed.is_empty() {
+            return Ok(None);
+        }
+        match parse_host_addr(trimmed, port) {
+            Ok(addr) => return Ok(Some(addr)),
+            Err(e) => {
+                println!("Invalid host \"{trimmed}\": {e}");
+            }
         }
     }
 }
@@ -255,8 +275,18 @@ fn spawn_key_listener(running: Arc<AtomicBool>, verbose: Arc<AtomicBool>) -> thr
 }
 
 fn main() {
+    std::panic::set_hook(Box::new(|info| {
+        let _ = disable_raw_mode();
+        eprintln!("\n[PANIC] padwarp encountered an unexpected error: {info}");
+        eprintln!("Please report this at https://github.com/TheBrunoRM/padwarp/issues");
+        if INTERACTIVE_SESSION.load(Ordering::Relaxed) {
+            wait_for_exit_key();
+        }
+    }));
+
     let cli = Cli::parse();
     let interactive = !cli.server && !cli.client;
+    INTERACTIVE_SESSION.store(interactive, Ordering::Relaxed);
 
     let mode = if cli.server {
         Mode::Server
@@ -275,6 +305,13 @@ fn main() {
 
     let running = Arc::new(AtomicBool::new(true));
     let verbose = Arc::new(AtomicBool::new(cli.verbose));
+
+    // Handle Ctrl+C, SIGTERM, and Windows console [X] close cleanly so rumble stops and
+    // virtual controllers unplug properly.
+    let signal_running = Arc::clone(&running);
+    let _ = ctrlc::set_handler(move || {
+        signal_running.store(false, Ordering::Relaxed);
+    });
 
     let result = match mode {
         Mode::Server => {

@@ -1,5 +1,7 @@
 use crate::log::{log_info, log_verbose};
-use crate::protocol::{GamepadState, Packet, RumbleState, is_newer_seq};
+use crate::protocol::{
+    DecodeError, GamepadState, PROTOCOL_VERSION, Packet, RumbleState, is_newer_seq,
+};
 use crate::virtual_pad::{VirtualPad, VirtualPadBus};
 use if_addrs::IfAddr;
 use std::collections::HashMap;
@@ -10,8 +12,15 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 const PAD_TIMEOUT: Duration = Duration::from_secs(5);
+const NEUTRALIZE_TIMEOUT: Duration = Duration::from_millis(600);
+const CLEANUP_INTERVAL: Duration = Duration::from_millis(100);
 const CREATE_RETRY_COOLDOWN: Duration = Duration::from_secs(2);
 const RUMBLE_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(1);
+const ACK_INTERVAL: Duration = Duration::from_secs(1);
+const WARN_LOG_COOLDOWN: Duration = Duration::from_secs(5);
+const MAX_PADS: usize = 64;
+const MAX_CONSECUTIVE_UPDATE_ERRORS: u32 = 5;
+const RELEASES_URL: &str = "https://github.com/TheBrunoRM/padwarp/releases";
 
 struct ActivePad {
     pad: VirtualPad,
@@ -20,6 +29,8 @@ struct ActivePad {
     last_seen: Instant,
     last_rumble: RumbleState,
     last_rumble_sent: Instant,
+    neutralized: bool,
+    consecutive_errors: u32,
 }
 
 fn local_lan_ipv4s() -> Vec<Ipv4Addr> {
@@ -39,24 +50,51 @@ fn local_lan_ipv4s() -> Vec<Ipv4Addr> {
     ips
 }
 
+fn bind_server_socket(port: u16) -> Result<UdpSocket, Box<dyn std::error::Error>> {
+    match UdpSocket::bind(("0.0.0.0", port)) {
+        Ok(socket) => Ok(socket),
+        Err(e) => {
+            let msg = match e.kind() {
+                io::ErrorKind::AddrInUse => format!(
+                    "UDP port {port} is already in use — is another padwarp server already running? Try --port <other>."
+                ),
+                io::ErrorKind::PermissionDenied => format!(
+                    "Permission denied binding UDP port {port}. Try a port above 1024 with --port <port>."
+                ),
+                _ => format!("Failed to bind UDP port {port}: {e}"),
+            };
+            Err(msg.into())
+        }
+    }
+}
+
+fn maybe_log_throttled(last_warn: &mut Option<Instant>, msg: &str) {
+    let now = Instant::now();
+    if last_warn.is_none_or(|t| now.duration_since(t) >= WARN_LOG_COOLDOWN) {
+        *last_warn = Some(now);
+        log_info(msg);
+    }
+}
+
 pub fn run_server(
     port: u16,
     running: Arc<AtomicBool>,
     verbose: Arc<AtomicBool>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let bus = VirtualPadBus::connect()?;
-    let socket = UdpSocket::bind(("0.0.0.0", port))?;
+    let mut bus = VirtualPadBus::connect()?;
+    let socket = bind_server_socket(port)?;
     socket.set_read_timeout(Some(Duration::from_millis(5)))?;
+    let bound_port = socket.local_addr()?.port();
 
     let host_name = hostname::get()
         .ok()
         .and_then(|s| s.into_string().ok())
-        .unwrap_or_else(|| "padlink-server".to_string());
+        .unwrap_or_else(|| "padwarp-server".to_string());
 
     let lan_ips = local_lan_ipv4s();
     if lan_ips.is_empty() {
         log_info(&format!(
-            "[SERVER] Listening on UDP 0.0.0.0:{port} as \"{host_name}\""
+            "[SERVER] Listening on UDP 0.0.0.0:{bound_port} as \"{host_name}\""
         ));
     } else {
         let ip_list = lan_ips
@@ -65,116 +103,188 @@ pub fn run_server(
             .collect::<Vec<_>>()
             .join(", ");
         log_info(&format!(
-            "[SERVER] Listening on UDP 0.0.0.0:{port} as \"{host_name}\" (LAN IP: {ip_list})"
+            "[SERVER] Listening on UDP 0.0.0.0:{bound_port} as \"{host_name}\" (LAN IP: {ip_list})"
         ));
     }
     log_info("[SERVER] Keys: [V] toggle verbose logs | [Q] quit");
 
     let mut pads: HashMap<(SocketAddr, u8), ActivePad> = HashMap::new();
     let mut failed_creates: HashMap<(SocketAddr, u8), Instant> = HashMap::new();
+    let mut client_last_ack: HashMap<SocketAddr, Instant> = HashMap::new();
+    let mut bus_needs_reconnect = false;
+    let mut last_recv_warn: Option<Instant> = None;
+    let mut last_mismatch_warn: Option<Instant> = None;
+    let mut last_limit_warn: Option<Instant> = None;
     let mut buf = [0u8; 128];
     let mut last_cleanup = Instant::now();
 
     while running.load(Ordering::Relaxed) {
         match socket.recv_from(&mut buf) {
-            Ok((len, src)) => {
-                if let Some(pkt) = Packet::decode(&buf[..len]) {
-                    match pkt {
-                        Packet::Discover => {
-                            let offer = Packet::encode_offer(&host_name);
-                            let _ = socket.send_to(&offer, src);
-                            log_verbose(
-                                &verbose,
-                                &format!("[DISCOVER] Replied to {src} with offer \"{host_name}\""),
-                            );
-                        }
-                        Packet::State {
-                            controller_id,
-                            seq,
-                            state,
-                        } => {
-                            let key = (src, controller_id);
-                            let now = Instant::now();
+            Ok((len, src)) => match Packet::decode_checked(&buf[..len]) {
+                Ok(pkt) => match pkt {
+                    Packet::Discover => {
+                        let offer = Packet::encode_offer(&host_name);
+                        let _ = socket.send_to(&offer, src);
+                        log_verbose(
+                            &verbose,
+                            &format!("[DISCOVER] Replied to {src} with offer \"{host_name}\""),
+                        );
+                    }
+                    Packet::State {
+                        controller_id,
+                        seq,
+                        state,
+                    } => {
+                        let key = (src, controller_id);
+                        let now = Instant::now();
 
-                            if let Some(active) = pads.get_mut(&key) {
-                                if !is_newer_seq(seq, active.last_seq) {
-                                    continue;
-                                }
-                                active.last_seq = seq;
-                                active.last_seen = now;
-                                if active.applied_state != Some(state) {
-                                    match active.pad.update(state) {
-                                        Ok(()) => {
-                                            active.applied_state = Some(state);
-                                            log_verbose(
-                                                &verbose,
-                                                &format!(
-                                                    "[RX] {src} pad#{controller_id} seq={seq} btn=0x{:04X} lt={} rt={} L=({},{}) R=({},{})",
-                                                    state.buttons, state.lt, state.rt, state.lx, state.ly, state.rx, state.ry
-                                                ),
-                                            );
-                                        }
-                                        Err(e) if e.transient => {
-                                            // Driver still finishing pad startup; next packet/keepalive will retry.
-                                        }
-                                        Err(e) => {
+                        // Acknowledge new clients immediately so they know the path is healthy.
+                        let should_ack = client_last_ack
+                            .get(&src)
+                            .is_none_or(|t| now.duration_since(*t) >= ACK_INTERVAL);
+                        if should_ack {
+                            let _ = socket.send_to(&Packet::encode_ack(), src);
+                            client_last_ack.insert(src, now);
+                        }
+
+                        if let Some(active) = pads.get_mut(&key) {
+                            if !is_newer_seq(seq, active.last_seq) {
+                                continue;
+                            }
+                            active.last_seq = seq;
+                            active.last_seen = now;
+                            active.neutralized = false;
+                            if active.applied_state != Some(state) {
+                                match active.pad.update(state) {
+                                    Ok(()) => {
+                                        active.applied_state = Some(state);
+                                        active.consecutive_errors = 0;
+                                        log_verbose(
+                                            &verbose,
+                                            &format!(
+                                                "[RX] {src} pad#{controller_id} seq={seq} btn=0x{:04X} lt={} rt={} L=({},{}) R=({},{})",
+                                                state.buttons,
+                                                state.lt,
+                                                state.rt,
+                                                state.lx,
+                                                state.ly,
+                                                state.rx,
+                                                state.ry
+                                            ),
+                                        );
+                                    }
+                                    Err(e) if e.transient => {
+                                        // Driver still finishing pad startup; next packet/keepalive will retry.
+                                    }
+                                    Err(e) => {
+                                        active.consecutive_errors += 1;
+                                        if active.consecutive_errors == 1 {
                                             log_info(&format!(
                                                 "[WARN] Failed to update pad #{controller_id} ({src}): {e}"
                                             ));
                                         }
+                                        if active.consecutive_errors >= MAX_CONSECUTIVE_UPDATE_ERRORS
+                                        {
+                                            log_info(&format!(
+                                                "[WARN] Resetting virtual pad #{controller_id} ({src}) after {} consecutive errors; will recreate.",
+                                                active.consecutive_errors
+                                            ));
+                                            pads.remove(&key);
+                                            failed_creates.insert(key, now);
+                                            bus_needs_reconnect = true;
+                                        }
                                     }
                                 }
-                            } else {
-                                if let Some(&failed_at) = failed_creates.get(&key)
-                                    && now.duration_since(failed_at) < CREATE_RETRY_COOLDOWN
-                                {
-                                    continue;
-                                }
+                            }
+                        } else {
+                            if pads.len() >= MAX_PADS {
+                                maybe_log_throttled(
+                                    &mut last_limit_warn,
+                                    &format!(
+                                        "[WARN] Maximum virtual pad limit ({MAX_PADS}) reached; ignoring pad #{controller_id} from {src}."
+                                    ),
+                                );
+                                continue;
+                            }
 
-                                let label = format!("PadLink Xbox 360 #{controller_id}");
-                                match bus.create_pad(&label) {
-                                    Ok(mut pad) => {
-                                        failed_creates.remove(&key);
-                                        let applied_state = pad.update(state).ok().map(|()| state);
-                                        pads.insert(
-                                            key,
-                                            ActivePad {
-                                                pad,
-                                                last_seq: seq,
-                                                applied_state,
-                                                last_seen: now,
-                                                last_rumble: RumbleState::default(),
-                                                last_rumble_sent: now,
-                                            },
-                                        );
-                                        log_info(&format!(
-                                            "[+] Virtual pad #{controller_id} plugged in (from {src}, active: {})",
-                                            pads.len()
-                                        ));
+                            if let Some(&failed_at) = failed_creates.get(&key)
+                                && now.duration_since(failed_at) < CREATE_RETRY_COOLDOWN
+                            {
+                                continue;
+                            }
+
+                            if bus_needs_reconnect {
+                                match VirtualPadBus::connect() {
+                                    Ok(new_bus) => {
+                                        bus = new_bus;
+                                        bus_needs_reconnect = false;
+                                        log_info("[SERVER] Reconnected to virtual gamepad driver.");
                                     }
                                     Err(e) => {
                                         failed_creates.insert(key, now);
                                         log_info(&format!(
-                                            "[ERR] Could not create virtual pad #{controller_id}: {e}"
+                                            "[ERR] Virtual gamepad driver unavailable: {e}"
                                         ));
+                                        continue;
                                     }
                                 }
                             }
-                        }
-                        Packet::Disconnect { controller_id } => {
-                            let key = (src, controller_id);
-                            failed_creates.remove(&key);
-                            if pads.remove(&key).is_some() {
-                                log_info(&format!(
-                                    "[-] Virtual pad #{controller_id} unplugged (from {src}, active: {})",
-                                    pads.len()
-                                ));
+
+                            let label = format!("PadWarp Xbox 360 #{controller_id}");
+                            match bus.create_pad(&label) {
+                                Ok(mut pad) => {
+                                    failed_creates.remove(&key);
+                                    let applied_state = pad.update(state).ok().map(|()| state);
+                                    pads.insert(
+                                        key,
+                                        ActivePad {
+                                            pad,
+                                            last_seq: seq,
+                                            applied_state,
+                                            last_seen: now,
+                                            last_rumble: RumbleState::default(),
+                                            last_rumble_sent: now,
+                                            neutralized: false,
+                                            consecutive_errors: 0,
+                                        },
+                                    );
+                                    log_info(&format!(
+                                        "[+] Virtual pad #{controller_id} plugged in (from {src}, active: {})",
+                                        pads.len()
+                                    ));
+                                }
+                                Err(e) => {
+                                    failed_creates.insert(key, now);
+                                    bus_needs_reconnect = true;
+                                    log_info(&format!(
+                                        "[ERR] Could not create virtual pad #{controller_id}: {e}"
+                                    ));
+                                }
                             }
                         }
-                        Packet::Offer { .. } | Packet::Rumble { .. } => {}
                     }
+                    Packet::Disconnect { controller_id } => {
+                        let key = (src, controller_id);
+                        failed_creates.remove(&key);
+                        if pads.remove(&key).is_some() {
+                            log_info(&format!(
+                                "[-] Virtual pad #{controller_id} unplugged (from {src}, active: {})",
+                                pads.len()
+                            ));
+                        }
+                    }
+                    Packet::Offer { .. } | Packet::Rumble { .. } | Packet::Ack => {}
+                },
+                Err(DecodeError::VersionMismatch { found }) => {
+                    maybe_log_throttled(
+                        &mut last_mismatch_warn,
+                        &format!(
+                            "[WARN] Client {src} uses protocol v{found}, but this server uses v{PROTOCOL_VERSION}. Update both machines from {RELEASES_URL}"
+                        ),
+                    );
                 }
-            }
+                Err(DecodeError::Invalid) => {}
+            },
             // ConnectionReset (WSAECONNRESET / os error 10054) is a normal Winsock quirk on UDP
             // sockets when a previous peer closed its port (e.g. client exited mid-rumble).
             Err(e)
@@ -185,7 +295,10 @@ pub fn run_server(
                         | io::ErrorKind::ConnectionReset
                 ) => {}
             Err(e) => {
-                log_info(&format!("[WARN] UDP recv error: {e}"));
+                maybe_log_throttled(
+                    &mut last_recv_warn,
+                    &format!("[WARN] UDP recv error: {e}"),
+                );
             }
         }
 
@@ -218,14 +331,46 @@ pub fn run_server(
             }
         }
 
-        if last_cleanup.elapsed() >= Duration::from_secs(1) {
-            last_cleanup = Instant::now();
-            failed_creates.retain(|_, failed_at| failed_at.elapsed() < CREATE_RETRY_COOLDOWN);
-            let expired: Vec<(SocketAddr, u8)> = pads
-                .iter()
-                .filter(|(_, p)| p.last_seen.elapsed() > PAD_TIMEOUT)
-                .map(|(k, _)| *k)
-                .collect();
+        if last_cleanup.elapsed() >= CLEANUP_INTERVAL {
+            let now = Instant::now();
+            last_cleanup = now;
+            failed_creates.retain(|_, failed_at| now.duration_since(*failed_at) < CREATE_RETRY_COOLDOWN);
+
+            let mut expired: Vec<(SocketAddr, u8)> = Vec::new();
+            for (&key, active) in pads.iter_mut() {
+                let silence = now.duration_since(active.last_seen);
+                if silence > PAD_TIMEOUT {
+                    expired.push(key);
+                } else if silence > NEUTRALIZE_TIMEOUT && !active.neutralized {
+                    // Fail-safe on brief Wi-Fi drops: release buttons and center sticks while
+                    // keeping the virtual Xbox 360 slot alive until PAD_TIMEOUT.
+                    let neutral = GamepadState::default();
+                    if active.applied_state != Some(neutral) {
+                        match active.pad.update(neutral) {
+                            Ok(()) => {
+                                active.applied_state = Some(neutral);
+                                active.neutralized = true;
+                                log_verbose(
+                                    &verbose,
+                                    &format!(
+                                        "[FAILSAFE] Neutralized pad #{} from {} after {}ms silence",
+                                        key.1,
+                                        key.0,
+                                        silence.as_millis()
+                                    ),
+                                );
+                            }
+                            Err(e) if e.transient => {}
+                            Err(_) => {
+                                active.neutralized = true;
+                            }
+                        }
+                    } else {
+                        active.neutralized = true;
+                    }
+                }
+            }
+
             for key in expired {
                 pads.remove(&key);
                 log_info(&format!(
@@ -235,11 +380,16 @@ pub fn run_server(
                     pads.len()
                 ));
             }
+
+            client_last_ack.retain(|addr, _| pads.keys().any(|(src, _)| src == addr));
         }
     }
 
     if !pads.is_empty() {
-        log_info(&format!("[SERVER] Unplugging {} virtual pad(s)...", pads.len()));
+        log_info(&format!(
+            "[SERVER] Unplugging {} virtual pad(s)...",
+            pads.len()
+        ));
         pads.clear();
     }
     log_info("[SERVER] Stopped.");
