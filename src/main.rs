@@ -100,11 +100,21 @@ fn wait_for_exit_key() {
     }
 }
 
+fn reject_port_zero(addr: SocketAddr) -> io::Result<SocketAddr> {
+    if addr.port() == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Port 0 is not valid; please specify a port between 1 and 65535.",
+        ));
+    }
+    Ok(addr)
+}
+
 fn parse_host_addr(host: &str, default_port: u16) -> io::Result<SocketAddr> {
     let trimmed = host.trim();
     if let Ok(addr) = trimmed.parse::<SocketAddr>() {
         if addr.is_ipv4() {
-            return Ok(addr);
+            return reject_port_zero(addr);
         }
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -113,7 +123,7 @@ fn parse_host_addr(host: &str, default_port: u16) -> io::Result<SocketAddr> {
     }
     if let Ok(ip) = trimmed.parse::<IpAddr>() {
         if ip.is_ipv4() {
-            return Ok(SocketAddr::new(ip, default_port));
+            return reject_port_zero(SocketAddr::new(ip, default_port));
         }
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -125,7 +135,7 @@ fn parse_host_addr(host: &str, default_port: u16) -> io::Result<SocketAddr> {
     } else {
         (trimmed, default_port).to_socket_addrs()?.collect()
     };
-    resolved
+    let addr = resolved
         .into_iter()
         .find(SocketAddr::is_ipv4)
         .ok_or_else(|| {
@@ -135,7 +145,8 @@ fn parse_host_addr(host: &str, default_port: u16) -> io::Result<SocketAddr> {
                     "Could not resolve \"{trimmed}\" to an IPv4 address (IPv6 is not supported yet)."
                 ),
             )
-        })
+        })?;
+    reject_port_zero(addr)
 }
 
 fn prompt_mode() -> io::Result<Option<Mode>> {
@@ -307,6 +318,15 @@ fn spawn_key_listener(running: Arc<AtomicBool>, verbose: Arc<AtomicBool>) -> thr
     })
 }
 
+/// Install Ctrl+C, SIGTERM, and Windows console [X] close handlers right before streaming
+/// starts so discovery and manual IP prompts still exit immediately on Ctrl+C / SIGTERM.
+fn install_signal_handler(running: &Arc<AtomicBool>) {
+    let signal_running = Arc::clone(running);
+    let _ = ctrlc::set_handler(move || {
+        signal_running.store(false, Ordering::Relaxed);
+    });
+}
+
 fn main() {
     std::panic::set_hook(Box::new(|info| {
         let _ = disable_raw_mode();
@@ -339,15 +359,9 @@ fn main() {
     let running = Arc::new(AtomicBool::new(true));
     let verbose = Arc::new(AtomicBool::new(cli.verbose));
 
-    // Handle Ctrl+C, SIGTERM, and Windows console [X] close cleanly so rumble stops and
-    // virtual controllers unplug properly.
-    let signal_running = Arc::clone(&running);
-    let _ = ctrlc::set_handler(move || {
-        signal_running.store(false, Ordering::Relaxed);
-    });
-
     let result = match mode {
         Mode::Server => {
+            install_signal_handler(&running);
             let raw_guard = RawModeGuard::enter().ok();
             let key_handle = raw_guard
                 .as_ref()
@@ -367,6 +381,7 @@ fn main() {
         }
         Mode::Client => match resolve_server(cli.host, cli.port) {
             Ok(Some(addr)) => {
+                install_signal_handler(&running);
                 let raw_guard = RawModeGuard::enter().ok();
                 let key_handle = raw_guard
                     .as_ref()
@@ -413,6 +428,13 @@ mod tests {
     fn parse_host_addr_rejects_ipv6() {
         assert!(parse_host_addr("::1", 42069).is_err());
         assert!(parse_host_addr("[::1]:42069", 42069).is_err());
+    }
+
+    #[test]
+    fn parse_host_addr_rejects_port_zero() {
+        assert!(parse_host_addr("192.168.1.50:0", 42069).is_err());
+        assert!(parse_host_addr("192.168.1.50", 0).is_err());
+        assert!(parse_host_addr("localhost:0", 42069).is_err());
     }
 
     #[test]
