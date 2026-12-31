@@ -13,7 +13,7 @@ use crossterm::event::{self, Event as KeyEventWrapper, KeyCode, KeyEventKind, Ke
 use crossterm::terminal::{disable_raw_mode, enable_raw_mode};
 use log::log_info;
 use protocol::DEFAULT_PORT;
-use std::io::{self, Write};
+use std::io::{self, IsTerminal, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, ToSocketAddrs};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -69,6 +69,9 @@ struct RawModeGuard;
 
 impl RawModeGuard {
     fn enter() -> io::Result<Self> {
+        if !io::stdin().is_terminal() {
+            return Err(io::Error::other("stdin is not a terminal"));
+        }
         enable_raw_mode()?;
         Ok(Self)
     }
@@ -108,6 +111,44 @@ impl Drop for HighResTimerGuard {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn read_single_key() -> io::Result<Option<(KeyCode, KeyModifiers)>> {
+    // Poll stdin directly first because crossterm 0.28 ignores POLLHUP/POLLERR/POLLNVAL
+    // from poll(), causing a 100% single-core busy-spin after a PTY hangs up.
+    let mut pfd = libc::pollfd {
+        fd: libc::STDIN_FILENO,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    let ret = unsafe { libc::poll(&mut pfd, 1, 50) };
+    if ret < 0 {
+        let err = io::Error::last_os_error();
+        return if err.kind() == io::ErrorKind::Interrupted {
+            Ok(None)
+        } else {
+            Err(err)
+        };
+    }
+    if ret == 0 {
+        return Ok(None);
+    }
+    if (pfd.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::BrokenPipe,
+            "terminal input closed",
+        ));
+    }
+    if (pfd.revents & libc::POLLIN) != 0
+        && event::poll(Duration::from_millis(5))?
+        && let KeyEventWrapper::Key(k) = event::read()?
+        && k.kind == KeyEventKind::Press
+    {
+        return Ok(Some((k.code, k.modifiers)));
+    }
+    Ok(None)
+}
+
+#[cfg(not(target_os = "linux"))]
 fn read_single_key() -> io::Result<Option<(KeyCode, KeyModifiers)>> {
     if event::poll(Duration::from_millis(50))?
         && let KeyEventWrapper::Key(k) = event::read()?
