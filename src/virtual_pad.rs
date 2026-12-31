@@ -33,17 +33,118 @@ impl fmt::Display for PadError {
 impl std::error::Error for PadError {}
 
 // ---------------------------------------------------------------------------
+// Linux Force-Feedback state tracker (shared by backend and unit tests)
+// ---------------------------------------------------------------------------
+#[cfg(any(target_os = "linux", test))]
+mod ff_state {
+    use crate::protocol::RumbleState;
+    use std::collections::{HashMap, HashSet};
+
+    pub const FF_GAIN_CODE: u16 = 0x60;
+    pub const FF_AUTOCENTER_CODE: u16 = 0x61;
+
+    /// Scales a 16-bit Linux FF magnitude by a 16-bit gain into 0..=255 while keeping
+    /// non-zero rumble values at least 1 so subtle motor effects are not truncated to 0.
+    pub fn scale_ff_magnitude(mag: u16, gain: u16) -> u8 {
+        if mag == 0 || gain == 0 {
+            return 0;
+        }
+        let scaled = (u64::from(mag) * u64::from(gain) + 32767) / 65535;
+        let byte = ((scaled * 255 + 32767) / 65535) as u8;
+        byte.max(1)
+    }
+
+    pub struct LinuxFfState {
+        effects: HashMap<i16, (u16, u16)>,
+        active: HashSet<i16>,
+        gain: u16,
+        last_rumble: RumbleState,
+    }
+
+    impl Default for LinuxFfState {
+        fn default() -> Self {
+            Self {
+                effects: HashMap::new(),
+                active: HashSet::new(),
+                gain: u16::MAX,
+                last_rumble: RumbleState::default(),
+            }
+        }
+    }
+
+    impl LinuxFfState {
+        pub fn on_upload(&mut self, id: i16, strong: u16, weak: u16) -> Option<RumbleState> {
+            self.effects.insert(id, (strong, weak));
+            if self.active.contains(&id) {
+                self.recompute()
+            } else {
+                None
+            }
+        }
+
+        pub fn on_erase(&mut self, id: i16) -> Option<RumbleState> {
+            self.effects.remove(&id);
+            if self.active.remove(&id) {
+                self.recompute()
+            } else {
+                None
+            }
+        }
+
+        pub fn on_ff_event(&mut self, code: u16, value: i32) -> Option<RumbleState> {
+            match code {
+                FF_GAIN_CODE => {
+                    self.gain = value.clamp(0, i32::from(u16::MAX)) as u16;
+                    self.recompute()
+                }
+                FF_AUTOCENTER_CODE => None,
+                _ => {
+                    let id = code as i16;
+                    if value > 0 && self.effects.contains_key(&id) {
+                        self.active.insert(id);
+                    } else if value <= 0 {
+                        self.active.remove(&id);
+                    }
+                    self.recompute()
+                }
+            }
+        }
+
+        fn recompute(&mut self) -> Option<RumbleState> {
+            let mut max_strong = 0u16;
+            let mut max_weak = 0u16;
+            for id in &self.active {
+                if let Some(&(strong, weak)) = self.effects.get(id) {
+                    max_strong = max_strong.max(strong);
+                    max_weak = max_weak.max(weak);
+                }
+            }
+            let rumble = RumbleState {
+                large: scale_ff_magnitude(max_strong, self.gain),
+                small: scale_ff_magnitude(max_weak, self.gain),
+            };
+            if rumble != self.last_rumble {
+                self.last_rumble = rumble;
+                Some(rumble)
+            } else {
+                None
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Linux backend (native kernel uinput via evdev — Xbox 360 + Force Feedback)
 // ---------------------------------------------------------------------------
 #[cfg(target_os = "linux")]
 mod backend {
+    use super::ff_state::LinuxFfState;
     use super::*;
     use evdev::uinput::{VirtualDevice, VirtualDeviceBuilder};
     use evdev::{
         AbsInfo, AbsoluteAxisType, AttributeSet, BusType, EventType, FFEffectKind, FFEffectType,
         InputEvent, InputEventKind, InputId, Key, UInputEventType, UinputAbsSetup,
     };
-    use std::collections::HashMap;
     use std::io;
     use std::os::unix::io::AsRawFd;
 
@@ -136,16 +237,14 @@ mod backend {
 
             Ok(VirtualPad {
                 device,
-                effects: HashMap::new(),
-                last_rumble: RumbleState::default(),
+                ff: LinuxFfState::default(),
             })
         }
     }
 
     pub struct VirtualPad {
         device: VirtualDevice,
-        effects: HashMap<i16, RumbleState>,
-        last_rumble: RumbleState,
+        ff: LinuxFfState,
     }
 
     impl VirtualPad {
@@ -206,43 +305,34 @@ mod backend {
             };
 
             for ev in pending {
-                match ev.kind() {
+                let update = match ev.kind() {
                     InputEventKind::UInput(code) if code == UInputEventType::UI_FF_UPLOAD.0 => {
-                        if let Ok(upload) = self.device.process_ff_upload(ev) {
-                            let id = upload.effect_id();
-                            if let FFEffectKind::Rumble {
+                        if let Ok(upload) = self.device.process_ff_upload(ev)
+                            && let FFEffectKind::Rumble {
                                 strong_magnitude,
                                 weak_magnitude,
                             } = upload.effect().kind
-                            {
-                                self.effects.insert(
-                                    id,
-                                    RumbleState {
-                                        large: (strong_magnitude >> 8) as u8,
-                                        small: (weak_magnitude >> 8) as u8,
-                                    },
-                                );
-                            }
+                        {
+                            self.ff
+                                .on_upload(upload.effect_id(), strong_magnitude, weak_magnitude)
+                        } else {
+                            None
                         }
                     }
                     InputEventKind::UInput(code) if code == UInputEventType::UI_FF_ERASE.0 => {
                         if let Ok(erase) = self.device.process_ff_erase(ev) {
-                            self.effects.remove(&(erase.effect_id() as i16));
+                            self.ff.on_erase(erase.effect_id() as i16)
+                        } else {
+                            None
                         }
                     }
                     _ if ev.event_type() == EventType::FORCEFEEDBACK => {
-                        let effect_id = ev.code() as i16;
-                        let rumble = if ev.value() > 0 {
-                            self.effects.get(&effect_id).copied().unwrap_or_default()
-                        } else {
-                            RumbleState::default()
-                        };
-                        if rumble != self.last_rumble {
-                            self.last_rumble = rumble;
-                            latest = Some(rumble);
-                        }
+                        self.ff.on_ff_event(ev.code(), ev.value())
                     }
-                    _ => {}
+                    _ => None,
+                };
+                if let Some(rumble) = update {
+                    latest = Some(rumble);
                 }
             }
 
@@ -371,3 +461,116 @@ mod backend {
 }
 
 pub use backend::{VirtualPad, VirtualPadBus};
+
+#[cfg(test)]
+mod tests {
+    use super::ff_state::{FF_AUTOCENTER_CODE, FF_GAIN_CODE, LinuxFfState, scale_ff_magnitude};
+    use super::RumbleState;
+
+    #[test]
+    fn scale_ff_magnitude_preserves_light_rumble_and_applies_gain() {
+        assert_eq!(scale_ff_magnitude(0, u16::MAX), 0);
+        assert_eq!(scale_ff_magnitude(u16::MAX, 0), 0);
+        assert_eq!(scale_ff_magnitude(1, u16::MAX), 1);
+        assert_eq!(scale_ff_magnitude(255, u16::MAX), 1);
+        assert_eq!(scale_ff_magnitude(u16::MAX, u16::MAX), 255);
+        assert_eq!(scale_ff_magnitude(u16::MAX, 0x8000), 128);
+    }
+
+    #[test]
+    fn linux_ff_gain_scales_instead_of_killing_rumble() {
+        let mut ff = LinuxFfState::default();
+        assert_eq!(ff.on_upload(1, u16::MAX, 0x8000), None);
+        assert_eq!(
+            ff.on_ff_event(1, 1),
+            Some(RumbleState {
+                large: 255,
+                small: 128,
+            })
+        );
+        assert_eq!(
+            ff.on_ff_event(FF_GAIN_CODE, 0x8000),
+            Some(RumbleState {
+                large: 128,
+                small: 64,
+            })
+        );
+        assert_eq!(
+            ff.on_ff_event(FF_GAIN_CODE, 0),
+            Some(RumbleState { large: 0, small: 0 })
+        );
+    }
+
+    #[test]
+    fn linux_ff_autocenter_is_ignored() {
+        let mut ff = LinuxFfState::default();
+        ff.on_upload(1, u16::MAX, 0);
+        assert_eq!(
+            ff.on_ff_event(1, 1),
+            Some(RumbleState {
+                large: 255,
+                small: 0,
+            })
+        );
+        assert_eq!(ff.on_ff_event(FF_AUTOCENTER_CODE, 0), None);
+        assert_eq!(ff.on_ff_event(FF_AUTOCENTER_CODE, u16::MAX as i32), None);
+    }
+
+    #[test]
+    fn linux_ff_tracks_multiple_concurrent_effects() {
+        let mut ff = LinuxFfState::default();
+        ff.on_upload(0, 0x8000, 0x4000);
+        ff.on_upload(1, 0x4000, 0xC000);
+
+        assert_eq!(
+            ff.on_ff_event(0, 1),
+            Some(RumbleState {
+                large: 128,
+                small: 64,
+            })
+        );
+        assert_eq!(
+            ff.on_ff_event(1, 1),
+            Some(RumbleState {
+                large: 128,
+                small: 191,
+            })
+        );
+        assert_eq!(
+            ff.on_ff_event(0, 0),
+            Some(RumbleState {
+                large: 64,
+                small: 191,
+            })
+        );
+        assert_eq!(
+            ff.on_ff_event(1, 0),
+            Some(RumbleState { large: 0, small: 0 })
+        );
+    }
+
+    #[test]
+    fn linux_ff_live_upload_and_erase_update_active_rumble() {
+        let mut ff = LinuxFfState::default();
+        ff.on_upload(2, 0x4000, 0);
+        assert_eq!(
+            ff.on_ff_event(2, 1),
+            Some(RumbleState {
+                large: 64,
+                small: 0,
+            })
+        );
+        assert_eq!(
+            ff.on_upload(2, u16::MAX, 0),
+            Some(RumbleState {
+                large: 255,
+                small: 0,
+            })
+        );
+        assert_eq!(
+            ff.on_erase(2),
+            Some(RumbleState { large: 0, small: 0 })
+        );
+        assert_eq!(ff.on_ff_event(2, 1), None);
+    }
+}

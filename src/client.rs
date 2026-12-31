@@ -35,6 +35,7 @@ struct TrackedPad {
     seq: u16,
     last_state: GamepadState,
     last_sent: Instant,
+    pending_analog: bool,
     last_rumble: RumbleState,
     rumble_effect: Option<Effect>,
 }
@@ -86,15 +87,15 @@ pub fn discover_servers(port: u16) -> io::Result<Vec<DiscoveredServer>> {
     let mut mismatch_warned = HashSet::new();
     let mut found = Vec::new();
     let start = Instant::now();
-    let mut last_send = Instant::now() - DISCOVERY_SEND_INTERVAL;
+    let mut last_send: Option<Instant> = None;
     let mut buf = [0u8; 128];
 
     while start.elapsed() < DISCOVERY_WINDOW {
-        if last_send.elapsed() >= DISCOVERY_SEND_INTERVAL {
+        if last_send.is_none_or(|t| t.elapsed() >= DISCOVERY_SEND_INTERVAL) {
             for &addr in &targets {
                 let _ = socket.send_to(&discover_pkt, addr);
             }
-            last_send = Instant::now();
+            last_send = Some(Instant::now());
         }
 
         match socket.recv_from(&mut buf) {
@@ -125,12 +126,40 @@ pub fn discover_servers(port: u16) -> io::Result<Vec<DiscoveredServer>> {
         }
     }
 
+    found.sort_by(|a, b| a.hostname.cmp(&b.hostname).then_with(|| a.addr.cmp(&b.addr)));
     Ok(found)
 }
 
-fn next_free_net_id(tracked: &HashMap<GamepadId, TrackedPad>) -> Option<u8> {
-    let used: HashSet<u8> = tracked.values().map(|p| p.net_id).collect();
+fn next_free_net_id(used_ids: impl IntoIterator<Item = u8>) -> Option<u8> {
+    let used: HashSet<u8> = used_ids.into_iter().collect();
     (0..=u8::MAX).find(|id| !used.contains(id))
+}
+
+/// Decides whether to send a state packet now and whether an analog-only change
+/// should be deferred until `MIN_ANALOG_INTERVAL` elapses (instead of waiting
+/// up to `KEEPALIVE_INTERVAL`).
+#[inline]
+fn decide_state_send(state_changed: bool, buttons_changed: bool, elapsed: Duration) -> (bool, bool) {
+    let needs_keepalive = elapsed >= KEEPALIVE_INTERVAL;
+    let should_send = buttons_changed
+        || needs_keepalive
+        || (state_changed && elapsed >= MIN_ANALOG_INTERVAL);
+    let pending_analog = !should_send && state_changed;
+    (should_send, pending_analog)
+}
+
+/// Bounds the event wait timeout so deferred analog updates flush promptly at
+/// `MIN_ANALOG_INTERVAL` even when hardware stops emitting new events.
+fn compute_event_wait_timeout(pending_elapsed: impl IntoIterator<Item = Duration>) -> Option<Duration> {
+    let mut timeout = EVENT_WAIT_TIMEOUT;
+    for elapsed in pending_elapsed {
+        timeout = timeout.min(MIN_ANALOG_INTERVAL.saturating_sub(elapsed));
+    }
+    if timeout.is_zero() {
+        None
+    } else {
+        Some(timeout)
+    }
 }
 
 #[inline]
@@ -295,17 +324,20 @@ fn apply_rumble(gilrs: &mut Gilrs, gid: GamepadId, pad: &mut TrackedPad, rumble:
     }
 }
 
-fn next_event_filtered(gilrs: &mut Gilrs, blocking_timeout: Option<Duration>) -> Option<Event> {
-    let raw = match blocking_timeout {
-        Some(timeout) => gilrs.next_event_blocking(Some(timeout)),
-        None => gilrs.next_event(),
-    };
-    let ev = raw.filter_ev(&axis_dpad_to_button, gilrs)?;
-    if ev.is_dropped() {
-        return None;
+fn next_event_filtered(gilrs: &mut Gilrs, mut blocking_timeout: Option<Duration>) -> Option<Event> {
+    for _ in 0..MAX_EVENTS_PER_TICK {
+        let raw = match blocking_timeout.take() {
+            Some(timeout) => gilrs.next_event_blocking(Some(timeout)),
+            None => gilrs.next_event(),
+        };
+        let ev = raw.filter_ev(&axis_dpad_to_button, gilrs)?;
+        if ev.is_dropped() {
+            continue;
+        }
+        gilrs.update(&ev);
+        return Some(ev);
     }
-    gilrs.update(&ev);
-    Some(ev)
+    None
 }
 
 fn log_waiting_hint() {
@@ -354,12 +386,13 @@ pub fn run_client(
     let mut last_seq_by_net_id = [0u16; 256];
     let mut last_server_ack: Option<Instant> = None;
     let mut first_stream_at: Option<Instant> = None;
+    let mut ever_connected = false;
     let mut server_unreachable_warned = false;
     let mut last_mismatch_warn: Option<Instant> = None;
 
     // Register already connected controllers
     for (gid, gamepad) in gilrs.gamepads() {
-        if let Some(net_id) = next_free_net_id(&tracked) {
+        if let Some(net_id) = next_free_net_id(tracked.values().map(|p| p.net_id)) {
             let state = read_gamepad_state(&gamepad);
             let seq = last_seq_by_net_id[usize::from(net_id)].wrapping_add(1);
             last_seq_by_net_id[usize::from(net_id)] = seq;
@@ -378,6 +411,7 @@ pub fn run_client(
                     seq,
                     last_state: state,
                     last_sent: Instant::now(),
+                    pending_analog: false,
                     last_rumble: RumbleState::default(),
                     rumble_effect: None,
                 },
@@ -397,13 +431,20 @@ pub fn run_client(
         // Block briefly waiting for the first input event (wakes instantly on event arrival,
         // avoiding Windows' 15.6 ms thread::sleep granularity), then drain a bounded batch so
         // defective hardware or noisy accelerometers can never starve rumble, keepalives, or quit.
-        let mut next_ev = next_event_filtered(&mut gilrs, Some(EVENT_WAIT_TIMEOUT));
+        let loop_now = Instant::now();
+        let wait_timeout = compute_event_wait_timeout(
+            tracked
+                .values()
+                .filter(|p| p.pending_analog)
+                .map(|p| loop_now.duration_since(p.last_sent)),
+        );
+        let mut next_ev = next_event_filtered(&mut gilrs, wait_timeout);
         let mut events_this_tick = 0usize;
         while let Some(Event { id, event, .. }) = next_ev {
             match event {
                 EventType::Connected => {
                     if !tracked.contains_key(&id)
-                        && let Some(net_id) = next_free_net_id(&tracked)
+                        && let Some(net_id) = next_free_net_id(tracked.values().map(|p| p.net_id))
                     {
                         let gamepad = gilrs.gamepad(id);
                         let state = read_gamepad_state(&gamepad);
@@ -424,6 +465,7 @@ pub fn run_client(
                                 seq,
                                 last_state: state,
                                 last_sent: Instant::now(),
+                                pending_analog: false,
                                 last_rumble: RumbleState::default(),
                                 rumble_effect: None,
                             },
@@ -458,9 +500,9 @@ pub fn run_client(
                 Ok(len) => match Packet::decode_checked(&rx_buf[..len]) {
                     Ok(Packet::Ack) => {
                         let now = Instant::now();
-                        let was_first = last_server_ack.is_none();
                         last_server_ack = Some(now);
-                        if was_first || server_unreachable_warned {
+                        if !ever_connected || server_unreachable_warned {
+                            ever_connected = true;
                             server_unreachable_warned = false;
                             log_info(&format!("[CLIENT] Connected to server {server_addr}"));
                         }
@@ -470,7 +512,8 @@ pub fn run_client(
                         rumble,
                     }) => {
                         let now = Instant::now();
-                        if last_server_ack.is_none() || server_unreachable_warned {
+                        if !ever_connected || server_unreachable_warned {
+                            ever_connected = true;
                             server_unreachable_warned = false;
                             log_info(&format!("[CLIENT] Connected to server {server_addr}"));
                         }
@@ -553,9 +596,17 @@ pub fn run_client(
             }
         }
 
+        // Reset heartbeat timestamps while idle with zero controllers so replugging a pad
+        // after >3s does not emit a false unreachable warning before the server replies.
+        if tracked.is_empty() {
+            last_server_ack = None;
+            first_stream_at = None;
+            server_unreachable_warned = false;
+        }
+
         for (&gid, pad) in tracked.iter_mut() {
             let gamepad = gilrs.gamepad(gid);
-            let is_dirty = dirty_ids.contains(&gid);
+            let is_dirty = dirty_ids.contains(&gid) || pad.pending_analog;
             let elapsed = now.duration_since(pad.last_sent);
             let needs_keepalive = elapsed >= KEEPALIVE_INTERVAL;
 
@@ -568,10 +619,11 @@ pub fn run_client(
             let buttons_changed = new_state.buttons != pad.last_state.buttons;
 
             // Button transitions and keepalives always send immediately; analog-only jitter
-            // is rate-limited so noisy sticks cannot flood UDP or wrap the 16-bit sequence number.
-            let should_send = buttons_changed
-                || needs_keepalive
-                || (state_changed && elapsed >= MIN_ANALOG_INTERVAL);
+            // is rate-limited so noisy sticks cannot flood UDP or wrap the 16-bit sequence number,
+            // while `pending_analog` ensures the latest value flushes promptly at MIN_ANALOG_INTERVAL.
+            let (should_send, pending_analog) =
+                decide_state_send(state_changed, buttons_changed, elapsed);
+            pad.pending_analog = pending_analog;
 
             if should_send {
                 pad.seq = pad.seq.wrapping_add(1);
@@ -624,4 +676,74 @@ pub fn run_client(
     }
     log_info("[CLIENT] Stopped.");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn f32_to_i16_boundaries_and_non_finite() {
+        assert_eq!(f32_to_i16(0.0), 0);
+        assert_eq!(f32_to_i16(1.0), 32767);
+        assert_eq!(f32_to_i16(-1.0), -32768);
+        assert_eq!(f32_to_i16(2.5), 32767);
+        assert_eq!(f32_to_i16(-2.5), -32768);
+        assert_eq!(f32_to_i16(f32::NAN), 0);
+        assert_eq!(f32_to_i16(f32::INFINITY), 0);
+        assert_eq!(f32_to_i16(f32::NEG_INFINITY), 0);
+    }
+
+    #[test]
+    fn finite_or_zero_handles_nan_and_inf() {
+        assert_eq!(finite_or_zero(0.42), 0.42);
+        assert_eq!(finite_or_zero(f32::NAN), 0.0);
+        assert_eq!(finite_or_zero(f32::INFINITY), 0.0);
+        assert_eq!(finite_or_zero(f32::NEG_INFINITY), 0.0);
+    }
+
+    #[test]
+    fn next_free_net_id_reuses_gaps_and_handles_full() {
+        assert_eq!(next_free_net_id([]), Some(0));
+        assert_eq!(next_free_net_id([0, 1, 3]), Some(2));
+        assert_eq!(next_free_net_id(0..=u8::MAX), None);
+    }
+
+    #[test]
+    fn decide_state_send_defers_fast_analog_without_dropping_it() {
+        assert_eq!(
+            decide_state_send(true, false, Duration::from_micros(500)),
+            (false, true)
+        );
+        assert_eq!(
+            decide_state_send(true, false, MIN_ANALOG_INTERVAL),
+            (true, false)
+        );
+        assert_eq!(decide_state_send(true, true, Duration::ZERO), (true, false));
+        assert_eq!(
+            decide_state_send(false, false, KEEPALIVE_INTERVAL),
+            (true, false)
+        );
+        assert_eq!(
+            decide_state_send(false, false, Duration::from_millis(10)),
+            (false, false)
+        );
+    }
+
+    #[test]
+    fn compute_event_wait_timeout_caps_wait_for_pending_analog() {
+        assert_eq!(compute_event_wait_timeout([]), Some(EVENT_WAIT_TIMEOUT));
+        assert_eq!(
+            compute_event_wait_timeout([Duration::from_micros(500)]),
+            Some(MIN_ANALOG_INTERVAL - Duration::from_micros(500))
+        );
+        assert_eq!(
+            compute_event_wait_timeout([MIN_ANALOG_INTERVAL]),
+            None
+        );
+        assert_eq!(
+            compute_event_wait_timeout([Duration::from_millis(10)]),
+            None
+        );
+    }
 }

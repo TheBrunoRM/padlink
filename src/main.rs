@@ -33,8 +33,8 @@ struct Cli {
     #[arg(short = 'c', long = "client", conflicts_with = "server")]
     client: bool,
 
-    /// Target server IPv4 address or hostname in client mode (skips LAN auto-discovery)
-    #[arg(short = 'H', long = "host")]
+    /// Target server IPv4 address or hostname (implies --client, skips LAN auto-discovery)
+    #[arg(short = 'H', long = "host", conflicts_with = "server")]
     host: Option<String>,
 
     /// UDP port to use for discovery and input streaming (1-65535)
@@ -218,27 +218,54 @@ fn resolve_server(host: Option<String>, port: u16) -> io::Result<Option<SocketAd
                 return Ok(Some(s.addr));
             }
             _ => {
-                log_info("[DISCOVER] Multiple servers found. Press a number to connect (or [Q] to quit):");
+                enum MultiChoice {
+                    Index(usize),
+                    Retry,
+                    Manual,
+                    Quit,
+                }
+
+                log_info(
+                    "[DISCOVER] Multiple servers found. Press a number to connect | [R] Retry | [M] Manual IP | [Q] Quit",
+                );
                 for (idx, s) in servers.iter().enumerate() {
                     log_info(&format!("  [{}] {} ({})", idx + 1, s.hostname, s.addr));
                 }
-                let _guard = RawModeGuard::enter()?;
-                loop {
-                    if let Some((code, mods)) = read_single_key()? {
-                        if is_ctrl_c(code, mods) {
-                            return Ok(None);
-                        }
-                        match code {
-                            KeyCode::Char('q') | KeyCode::Char('Q') | KeyCode::Esc => return Ok(None),
-                            KeyCode::Char(c) if c.is_ascii_digit() => {
-                                let num = c.to_digit(10).unwrap() as usize;
-                                if num >= 1 && num <= servers.len() {
-                                    return Ok(Some(servers[num - 1].addr));
-                                }
+                let choice = {
+                    let _guard = RawModeGuard::enter()?;
+                    loop {
+                        if let Some((code, mods)) = read_single_key()? {
+                            if is_ctrl_c(code, mods) {
+                                break MultiChoice::Quit;
                             }
-                            _ => {}
+                            match code {
+                                KeyCode::Char('r') | KeyCode::Char('R') => break MultiChoice::Retry,
+                                KeyCode::Char('m') | KeyCode::Char('M') => {
+                                    break MultiChoice::Manual;
+                                }
+                                KeyCode::Char('q') | KeyCode::Char('Q') | KeyCode::Esc => {
+                                    break MultiChoice::Quit;
+                                }
+                                KeyCode::Char(c) if c.is_ascii_digit() => {
+                                    let num = c.to_digit(10).unwrap() as usize;
+                                    if (1..=servers.len()).contains(&num) {
+                                        break MultiChoice::Index(num - 1);
+                                    }
+                                }
+                                _ => {}
+                            }
                         }
                     }
+                };
+                match choice {
+                    MultiChoice::Index(idx) => return Ok(Some(servers[idx].addr)),
+                    MultiChoice::Retry => continue,
+                    MultiChoice::Manual => {
+                        if let Some(addr) = prompt_manual_ip(port)? {
+                            return Ok(Some(addr));
+                        }
+                    }
+                    MultiChoice::Quit => return Ok(None),
                 }
             }
         }
@@ -285,12 +312,12 @@ fn main() {
     }));
 
     let cli = Cli::parse();
-    let interactive = !cli.server && !cli.client;
+    let interactive = !cli.server && !cli.client && cli.host.is_none();
     INTERACTIVE_SESSION.store(interactive, Ordering::Relaxed);
 
     let mode = if cli.server {
         Mode::Server
-    } else if cli.client {
+    } else if cli.client || cli.host.is_some() {
         Mode::Client
     } else {
         match prompt_mode() {
@@ -352,5 +379,37 @@ fn main() {
             wait_for_exit_key();
         }
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_host_addr_ipv4_and_port() {
+        assert_eq!(
+            parse_host_addr("192.168.1.50", 42069).unwrap(),
+            "192.168.1.50:42069".parse().unwrap()
+        );
+        assert_eq!(
+            parse_host_addr(" 192.168.1.50:50000 ", 42069).unwrap(),
+            "192.168.1.50:50000".parse().unwrap()
+        );
+    }
+
+    #[test]
+    fn parse_host_addr_rejects_ipv6() {
+        assert!(parse_host_addr("::1", 42069).is_err());
+        assert!(parse_host_addr("[::1]:42069", 42069).is_err());
+    }
+
+    #[test]
+    fn cli_host_implies_client_and_conflicts_with_server() {
+        let cli = Cli::try_parse_from(["padwarp", "--host", "192.168.1.10"]).unwrap();
+        assert!(!cli.server);
+        assert!(!cli.client);
+        assert_eq!(cli.host.as_deref(), Some("192.168.1.10"));
+        assert!(Cli::try_parse_from(["padwarp", "--server", "--host", "192.168.1.10"]).is_err());
     }
 }

@@ -15,6 +15,8 @@ const PAD_TIMEOUT: Duration = Duration::from_secs(5);
 const NEUTRALIZE_TIMEOUT: Duration = Duration::from_millis(600);
 const CLEANUP_INTERVAL: Duration = Duration::from_millis(100);
 const CREATE_RETRY_COOLDOWN: Duration = Duration::from_secs(2);
+const DISCONNECT_GRACE: Duration = Duration::from_millis(500);
+const RUMBLE_POLL_INTERVAL: Duration = Duration::from_millis(2);
 const RUMBLE_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(1);
 const ACK_INTERVAL: Duration = Duration::from_secs(1);
 const WARN_LOG_COOLDOWN: Duration = Duration::from_secs(5);
@@ -68,6 +70,15 @@ fn bind_server_socket(port: u16) -> Result<UdpSocket, Box<dyn std::error::Error>
     }
 }
 
+fn is_stale_post_disconnect(
+    seq: u16,
+    last_seq: u16,
+    disconnected_at: Instant,
+    now: Instant,
+) -> bool {
+    now.duration_since(disconnected_at) < DISCONNECT_GRACE && !is_newer_seq(seq, last_seq)
+}
+
 fn maybe_log_throttled(last_warn: &mut Option<Instant>, msg: &str) {
     let now = Instant::now();
     if last_warn.is_none_or(|t| now.duration_since(t) >= WARN_LOG_COOLDOWN) {
@@ -110,6 +121,7 @@ pub fn run_server(
 
     let mut pads: HashMap<(SocketAddr, u8), ActivePad> = HashMap::new();
     let mut failed_creates: HashMap<(SocketAddr, u8), Instant> = HashMap::new();
+    let mut recently_disconnected: HashMap<(SocketAddr, u8), (u16, Instant)> = HashMap::new();
     let mut client_last_ack: HashMap<SocketAddr, Instant> = HashMap::new();
     let mut bus_needs_reconnect = false;
     let mut last_recv_warn: Option<Instant> = None;
@@ -117,6 +129,7 @@ pub fn run_server(
     let mut last_limit_warn: Option<Instant> = None;
     let mut buf = [0u8; 128];
     let mut last_cleanup = Instant::now();
+    let mut last_rumble_poll = Instant::now();
 
     while running.load(Ordering::Relaxed) {
         match socket.recv_from(&mut buf) {
@@ -197,6 +210,15 @@ pub fn run_server(
                                 }
                             }
                         } else {
+                            if let Some(&(last_seq, disconnected_at)) =
+                                recently_disconnected.get(&key)
+                            {
+                                if is_stale_post_disconnect(seq, last_seq, disconnected_at, now) {
+                                    continue;
+                                }
+                                recently_disconnected.remove(&key);
+                            }
+
                             if pads.len() >= MAX_PADS {
                                 maybe_log_throttled(
                                     &mut last_limit_warn,
@@ -266,7 +288,8 @@ pub fn run_server(
                     Packet::Disconnect { controller_id } => {
                         let key = (src, controller_id);
                         failed_creates.remove(&key);
-                        if pads.remove(&key).is_some() {
+                        if let Some(active) = pads.remove(&key) {
+                            recently_disconnected.insert(key, (active.last_seq, Instant::now()));
                             log_info(&format!(
                                 "[-] Virtual pad #{controller_id} unplugged (from {src}, active: {})",
                                 pads.len()
@@ -305,29 +328,32 @@ pub fn run_server(
         // Forward any host rumble / force-feedback updates back to the owning client,
         // and periodically refresh continuous non-zero rumble so client safety timers don't cut it short.
         let now = Instant::now();
-        for (&(client_addr, controller_id), active) in pads.iter_mut() {
-            if let Some(rumble) = active.pad.poll_rumble() {
-                active.last_rumble = rumble;
-                active.last_rumble_sent = now;
-                let pkt = Packet::encode_rumble(controller_id, rumble);
-                let _ = socket.send_to(&pkt, client_addr);
-                // Double-send rumble-off packets so motors never get stuck if UDP drops a packet
-                if rumble.large == 0 && rumble.small == 0 {
+        if !pads.is_empty() && now.duration_since(last_rumble_poll) >= RUMBLE_POLL_INTERVAL {
+            last_rumble_poll = now;
+            for (&(client_addr, controller_id), active) in pads.iter_mut() {
+                if let Some(rumble) = active.pad.poll_rumble() {
+                    active.last_rumble = rumble;
+                    active.last_rumble_sent = now;
+                    let pkt = Packet::encode_rumble(controller_id, rumble);
+                    let _ = socket.send_to(&pkt, client_addr);
+                    // Double-send rumble-off packets so motors never get stuck if UDP drops a packet
+                    if rumble.large == 0 && rumble.small == 0 {
+                        let _ = socket.send_to(&pkt, client_addr);
+                    }
+                    log_verbose(
+                        &verbose,
+                        &format!(
+                            "[RUMBLE TX] -> {client_addr} pad#{controller_id} large={} small={}",
+                            rumble.large, rumble.small
+                        ),
+                    );
+                } else if (active.last_rumble.large > 0 || active.last_rumble.small > 0)
+                    && now.duration_since(active.last_rumble_sent) >= RUMBLE_KEEPALIVE_INTERVAL
+                {
+                    active.last_rumble_sent = now;
+                    let pkt = Packet::encode_rumble(controller_id, active.last_rumble);
                     let _ = socket.send_to(&pkt, client_addr);
                 }
-                log_verbose(
-                    &verbose,
-                    &format!(
-                        "[RUMBLE TX] -> {client_addr} pad#{controller_id} large={} small={}",
-                        rumble.large, rumble.small
-                    ),
-                );
-            } else if (active.last_rumble.large > 0 || active.last_rumble.small > 0)
-                && now.duration_since(active.last_rumble_sent) >= RUMBLE_KEEPALIVE_INTERVAL
-            {
-                active.last_rumble_sent = now;
-                let pkt = Packet::encode_rumble(controller_id, active.last_rumble);
-                let _ = socket.send_to(&pkt, client_addr);
             }
         }
 
@@ -335,6 +361,8 @@ pub fn run_server(
             let now = Instant::now();
             last_cleanup = now;
             failed_creates.retain(|_, failed_at| now.duration_since(*failed_at) < CREATE_RETRY_COOLDOWN);
+            recently_disconnected
+                .retain(|_, (_, disconnected_at)| now.duration_since(*disconnected_at) < DISCONNECT_GRACE);
 
             let mut expired: Vec<(SocketAddr, u8)> = Vec::new();
             for (&key, active) in pads.iter_mut() {
@@ -394,4 +422,23 @@ pub fn run_server(
     }
     log_info("[SERVER] Stopped.");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stale_post_disconnect_filters_only_old_packets_inside_grace_window() {
+        let base = Instant::now();
+        let within_grace = base + Duration::from_millis(100);
+        let after_grace = base + DISCONNECT_GRACE;
+
+        assert!(is_stale_post_disconnect(10, 10, base, within_grace));
+        assert!(is_stale_post_disconnect(9, 10, base, within_grace));
+        assert!(!is_stale_post_disconnect(11, 10, base, within_grace));
+        assert!(is_stale_post_disconnect(u16::MAX, 0, base, within_grace));
+        assert!(!is_stale_post_disconnect(0, u16::MAX, base, within_grace));
+        assert!(!is_stale_post_disconnect(9, 10, base, after_grace));
+    }
 }
