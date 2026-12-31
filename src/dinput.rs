@@ -544,16 +544,9 @@ impl ControllerMapping {
         caps: &DiAxisCaps,
         slots: &[usize],
         index: u8,
-    ) -> (i32, DiAxisRange) {
-        let slot = slots
-            .get(usize::from(index))
-            .copied()
-            .unwrap_or(usize::from(index));
-        if slot < 8 {
-            (raw.axes[slot], caps.ranges[slot])
-        } else {
-            (0, DiAxisRange::DEFAULT)
-        }
+    ) -> Option<(i32, DiAxisRange)> {
+        let slot = *slots.get(usize::from(index))?;
+        (slot < 8).then_some((raw.axes[slot], caps.ranges[slot]))
     }
 
     fn eval_button(src: InputSource, raw: &DiRawState, caps: &DiAxisCaps, slots: &[usize]) -> bool {
@@ -571,7 +564,9 @@ impl ControllerMapping {
                 half,
                 inverted,
             } => {
-                let (val, range) = Self::resolve_axis(raw, caps, slots, index);
+                let Some((val, range)) = Self::resolve_axis(raw, caps, slots, index) else {
+                    return false;
+                };
                 let mut s = normalize_axis_signed(val, range);
                 if inverted {
                     s = invert_i16_axis(s);
@@ -613,7 +608,9 @@ impl ControllerMapping {
                 half,
                 inverted,
             } => {
-                let (val, range) = Self::resolve_axis(raw, caps, slots, index);
+                let Some((val, range)) = Self::resolve_axis(raw, caps, slots, index) else {
+                    return 0;
+                };
                 normalize_axis_trigger(val, range, half, inverted)
             }
         }
@@ -632,7 +629,9 @@ impl ControllerMapping {
                 half,
                 inverted,
             } => {
-                let (val, range) = Self::resolve_axis(raw, caps, slots, index);
+                let Some((val, range)) = Self::resolve_axis(raw, caps, slots, index) else {
+                    return 0;
+                };
                 let mut s = match half {
                     None => normalize_axis_signed(val, range),
                     Some(h) => {
@@ -891,7 +890,7 @@ mod win {
         DirectInput8Create, GUID_POV, GUID_RxAxis, GUID_RyAxis, GUID_RzAxis, GUID_Slider,
         GUID_XAxis, GUID_YAxis, GUID_ZAxis, IDirectInput8W, IDirectInputDevice8W,
     };
-    use windows::Win32::Foundation::{HINSTANCE, HWND};
+    use windows::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, GetLastError, HINSTANCE, HWND};
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::Input::{
         GetRawInputDeviceInfoW, GetRawInputDeviceList, RAWINPUTDEVICELIST, RID_DEVICE_INFO,
@@ -986,23 +985,46 @@ mod win {
 
     /// Queries the Windows Raw Input device list for HID devices containing `"IG_"`
     /// and returns their `(vid, pid)` pairs for fast XInput deduplication without WMI.
-    fn query_xinput_vid_pids() -> HashSet<(u16, u16)> {
+    /// Returns `None` if enumeration fails (e.g. repeated hotplug races) so callers can
+    /// skip this cycle instead of duplicating XInput devices as DirectInput.
+    fn query_xinput_vid_pids() -> Option<HashSet<(u16, u16)>> {
         let mut xinput_ids = HashSet::new();
         let entry_size = size_of::<RAWINPUTDEVICELIST>() as u32;
         let mut count = 0u32;
 
         let res = unsafe { GetRawInputDeviceList(None, &mut count, entry_size) };
-        if res == u32::MAX || count == 0 {
-            return xinput_ids;
+        if res == u32::MAX {
+            return None;
+        }
+        if count == 0 {
+            return Some(xinput_ids);
         }
 
-        let mut list = vec![RAWINPUTDEVICELIST::default(); count as usize];
-        let filled =
-            unsafe { GetRawInputDeviceList(Some(list.as_mut_ptr()), &mut count, entry_size) };
-        if filled == u32::MAX {
-            return xinput_ids;
+        let mut list = Vec::new();
+        let mut fetched = false;
+        for _ in 0..3 {
+            list.resize(count as usize, RAWINPUTDEVICELIST::default());
+            let filled =
+                unsafe { GetRawInputDeviceList(Some(list.as_mut_ptr()), &mut count, entry_size) };
+            if filled != u32::MAX {
+                list.truncate(filled as usize);
+                fetched = true;
+                break;
+            }
+            if unsafe { GetLastError() } != ERROR_INSUFFICIENT_BUFFER {
+                return None;
+            }
+            count = 0;
+            if unsafe { GetRawInputDeviceList(None, &mut count, entry_size) } == u32::MAX {
+                return None;
+            }
+            if count == 0 {
+                return Some(xinput_ids);
+            }
         }
-        list.truncate(filled as usize);
+        if !fetched {
+            return None;
+        }
 
         for item in list {
             if item.dwType != RIM_TYPEHID {
@@ -1063,7 +1085,7 @@ mod win {
             }
         }
 
-        xinput_ids
+        Some(xinput_ids)
     }
 
     struct EnumeratedDevice {
@@ -1102,6 +1124,7 @@ mod win {
         device: &'a IDirectInputDevice8W,
         caps: &'a mut DiAxisCaps,
         slider_seen: usize,
+        pov_count: usize,
     }
 
     fn axis_slot_for_object(
@@ -1139,6 +1162,10 @@ mod win {
         unsafe {
             let obj = &*lpddoi;
             let ctx = &mut *(pvref.cast::<AxisEnumContext<'_>>());
+            if (obj.dwType & DIDFT_POV) != 0 || obj.guidType == GUID_POV {
+                ctx.pov_count = (ctx.pov_count + 1).min(4);
+                return BOOL(DIENUM_CONTINUE as i32);
+            }
             let Some(slot) = axis_slot_for_object(obj.guidType, &mut ctx.slider_seen) else {
                 return BOOL(DIENUM_CONTINUE as i32);
             };
@@ -1193,7 +1220,11 @@ mod win {
         let _ = unsafe { device.SetProperty(prop, &mut dw.diph) };
     }
 
-    fn joystate_to_raw(js: &DIJOYSTATE) -> DiRawState {
+    fn joystate_to_raw(js: &DIJOYSTATE, pov_count: usize) -> DiRawState {
+        let mut povs = js.rgdwPOV;
+        for slot in &mut povs[pov_count.min(4)..] {
+            *slot = u32::MAX;
+        }
         DiRawState {
             axes: [
                 js.lX,
@@ -1205,7 +1236,7 @@ mod win {
                 js.rglSlider[0],
                 js.rglSlider[1],
             ],
-            povs: js.rgdwPOV,
+            povs,
             buttons: js.rgbButtons,
         }
     }
@@ -1213,6 +1244,7 @@ mod win {
     struct DiDevice {
         device: IDirectInputDevice8W,
         caps: DiAxisCaps,
+        pov_count: usize,
         mapping: Option<ControllerMapping>,
     }
 
@@ -1280,7 +1312,10 @@ mod win {
                     None,
                 )
             }
-            .unwrap_or_default();
+            .map_err(|e| format!("CreateWindowExW failed: {e}"))?;
+            if hwnd.is_invalid() {
+                return Err("CreateWindowExW returned an invalid window handle".to_string());
+            }
 
             let mut raw_di: *mut c_void = core::ptr::null_mut();
             let create_res = unsafe {
@@ -1354,14 +1389,16 @@ mod win {
                 device: &device,
                 caps: &mut caps,
                 slider_seen: 0,
+                pov_count: 0,
             };
             let _ = unsafe {
                 device.EnumObjects(
                     Some(enum_objects_callback),
                     (&mut ctx as *mut AxisEnumContext<'_>).cast::<c_void>(),
-                    DIDFT_ABSAXIS,
+                    DIDFT_ABSAXIS | DIDFT_POV,
                 )
             };
+            let pov_count = ctx.pov_count;
 
             let _ = unsafe { device.Acquire() };
             let mapping = self.mappings.find(info.product_guid).cloned();
@@ -1369,12 +1406,18 @@ mod win {
             Some(DiDevice {
                 device,
                 caps,
+                pov_count,
                 mapping,
             })
         }
 
         pub fn enumerate(&mut self) -> DiEnumDiff {
-            let xinput_vid_pids = query_xinput_vid_pids();
+            let Some(xinput_vid_pids) = query_xinput_vid_pids() else {
+                return DiEnumDiff {
+                    added: Vec::new(),
+                    removed: Vec::new(),
+                };
+            };
             let mut discovered: Vec<EnumeratedDevice> = Vec::new();
             let _ = unsafe {
                 self.di.EnumDevices(
@@ -1419,7 +1462,10 @@ mod win {
         }
 
         pub fn poll_device(&mut self, guid: RawGuid) -> PollOutcome {
-            let mut js = DIJOYSTATE::default();
+            let mut js = DIJOYSTATE {
+                rgdwPOV: [u32::MAX; 4],
+                ..Default::default()
+            };
             let state_size = size_of::<DIJOYSTATE>() as u32;
             let unplugged = HRESULT(DIERR_UNPLUGGED);
 
@@ -1455,7 +1501,7 @@ mod win {
 
                 match result {
                     Ok(()) => {
-                        let raw = joystate_to_raw(&js);
+                        let raw = joystate_to_raw(&js, dev.pov_count);
                         let state = if let Some(ref mapping) = dev.mapping {
                             mapping.apply(&raw, &dev.caps)
                         } else {
@@ -1774,5 +1820,36 @@ mod tests {
         assert!(is_xinput_guid(guid_from_vid_pid(0x045e, 0x028e), &set));
         assert!(!is_xinput_guid(guid_from_vid_pid(0x054c, 0x09cc), &set));
         assert!(!is_xinput_guid(guid_from_vid_pid(0x0079, 0x0006), &set));
+    }
+
+    #[test]
+    fn missing_axes_do_not_bias_triggers_or_alias_other_axes() {
+        let mut caps = DiAxisCaps::default();
+        for slot in [AXIS_X, AXIS_Y, AXIS_RX, AXIS_RY] {
+            caps.present[slot] = true;
+            caps.ranges[slot] = DiAxisRange::DEFAULT;
+        }
+        // slots = [0, 1, 3, 4]; a4 and a5 are absent.
+        let mut raw = DiRawState::default();
+        raw.axes[AXIS_RY] = 32767;
+
+        let mapping = ControllerMapping::parse_sdl_line(
+            "03000000112200003344000000000000,4-Axis Pad,lefttrigger:a4,righttrigger:a5,dpup:+a4,rightx:a2,righty:a3,platform:Windows",
+        )
+        .expect("valid mapping");
+        let state = mapping.apply(&raw, &caps);
+        assert_eq!(state.lt, 0);
+        assert_eq!(state.rt, 0);
+        assert_eq!(state.buttons & BTN_DPAD_UP, 0);
+        assert_eq!(state.ry, -32767);
+
+        let empty_caps = DiAxisCaps::default();
+        let empty_mapping = ControllerMapping::parse_sdl_line(
+            "03000000112200003344000000000000,No-Axis Pad,lefttrigger:a3,leftx:a0,platform:Windows",
+        )
+        .expect("valid mapping");
+        let empty_state = empty_mapping.apply(&DiRawState::default(), &empty_caps);
+        assert_eq!(empty_state.lt, 0);
+        assert_eq!(empty_state.lx, 0);
     }
 }
