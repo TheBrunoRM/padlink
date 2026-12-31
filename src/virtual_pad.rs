@@ -56,6 +56,7 @@ mod ff_state {
     struct ActiveEffect {
         start_at: Instant,
         end_at: Option<Instant>,
+        repeats: u64,
     }
 
     /// Scales a 16-bit Linux FF magnitude by a 16-bit gain into 0..=255 while keeping
@@ -109,6 +110,12 @@ mod ff_state {
             if let Some(act) = self.active.get_mut(&id) {
                 if length_ms == 0 {
                     act.end_at = None;
+                } else {
+                    let total_ms = u64::from(length_ms).saturating_mul(act.repeats);
+                    act.end_at = act
+                        .start_at
+                        .max(now)
+                        .checked_add(Duration::from_millis(total_ms));
                 }
                 self.recompute(now)
             } else {
@@ -136,14 +143,24 @@ mod ff_state {
                     let id = code as i16;
                     if value > 0 {
                         if let Some(&spec) = self.effects.get(&id) {
-                            let start_at = now + Duration::from_millis(u64::from(spec.delay_ms));
+                            let repeats = value as u64;
+                            let start_at = now
+                                .checked_add(Duration::from_millis(u64::from(spec.delay_ms)))
+                                .unwrap_or(now);
                             let end_at = if spec.length_ms == 0 {
                                 None
                             } else {
-                                let total_ms = u64::from(spec.length_ms).saturating_mul(value as u64);
-                                Some(start_at + Duration::from_millis(total_ms))
+                                let total_ms = u64::from(spec.length_ms).saturating_mul(repeats);
+                                start_at.checked_add(Duration::from_millis(total_ms))
                             };
-                            self.active.insert(id, ActiveEffect { start_at, end_at });
+                            self.active.insert(
+                                id,
+                                ActiveEffect {
+                                    start_at,
+                                    end_at,
+                                    repeats,
+                                },
+                            );
                         }
                     } else {
                         self.active.remove(&id);
@@ -717,6 +734,37 @@ mod tests {
         assert_eq!(
             ff.tick(t0 + Duration::from_millis(170)),
             Some(RumbleState { large: 0, small: 0 })
+        );
+    }
+
+    #[test]
+    fn linux_ff_live_upload_updates_active_duration_and_handles_max_repeats() {
+        let t0 = Instant::now();
+        let mut ff = LinuxFfState::default();
+        ff.on_upload(0, u16::MAX, 0, 0, 0, t0);
+        assert_eq!(
+            ff.on_ff_event(0, 1, t0),
+            Some(RumbleState {
+                large: 255,
+                small: 0,
+            })
+        );
+        // Live-update active infinite effect to finite 100 ms duration at t0 + 50 ms.
+        assert_eq!(ff.on_upload(0, u16::MAX, 0, 100, 0, t0 + Duration::from_millis(50)), None);
+        assert_eq!(ff.tick(t0 + Duration::from_millis(149)), None);
+        assert_eq!(
+            ff.tick(t0 + Duration::from_millis(150)),
+            Some(RumbleState { large: 0, small: 0 })
+        );
+
+        // Max repeat count with max duration must not panic on Instant addition.
+        ff.on_upload(1, 0, u16::MAX, u16::MAX, 0, t0);
+        assert_eq!(
+            ff.on_ff_event(1, i32::MAX, t0),
+            Some(RumbleState {
+                large: 0,
+                small: 255,
+            })
         );
     }
 }
