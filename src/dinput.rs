@@ -1,0 +1,1778 @@
+//! Native Windows DirectInput8 backend with `IsXInputDevice` deduplication, SDL2
+//! `gamecontrollerdb.txt` mapping support, built-in profiles for common non-XInput
+//! controllers, and a generic USB 12-button fallback mapper.
+//!
+//! Pure-Rust mapping, normalization, POV conversion, and XInput-path matching logic
+//! is compiled under `#[cfg(any(target_os = "windows", test))]` so all unit tests run
+//! on both Linux and Windows.
+
+use crate::protocol::{
+    BTN_A, BTN_B, BTN_BACK, BTN_DPAD_DOWN, BTN_DPAD_LEFT, BTN_DPAD_RIGHT, BTN_DPAD_UP, BTN_GUIDE,
+    BTN_LB, BTN_LS, BTN_RB, BTN_RS, BTN_START, BTN_X, BTN_Y, GamepadState,
+};
+use std::collections::HashSet;
+
+pub const AXIS_X: usize = 0;
+pub const AXIS_Y: usize = 1;
+pub const AXIS_Z: usize = 2;
+pub const AXIS_RX: usize = 3;
+pub const AXIS_RY: usize = 4;
+pub const AXIS_RZ: usize = 5;
+#[cfg(target_os = "windows")]
+pub const AXIS_SLIDER0: usize = 6;
+#[cfg(target_os = "windows")]
+pub const AXIS_SLIDER1: usize = 7;
+
+/// Platform-independent representation of a Win32 `GUID` (used for both
+/// `guidInstance` to distinguish identical twin USB pads and `guidProduct`
+/// to extract VID/PID and match controller profiles).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub struct RawGuid {
+    pub data1: u32,
+    pub data2: u16,
+    pub data3: u16,
+    pub data4: [u8; 8],
+}
+
+impl RawGuid {
+    /// Extracts `(vid, pid)` from a DirectInput `guidProduct` GUID.
+    /// Windows encodes USB HID product GUIDs as `data1 = (pid << 16) | vid`.
+    #[inline]
+    pub fn vid_pid(self) -> (u16, u16) {
+        let vid = (self.data1 & 0xFFFF) as u16;
+        let pid = ((self.data1 >> 16) & 0xFFFF) as u16;
+        (vid, pid)
+    }
+
+    /// Lowercase 32-char hex string of the 16 little-endian GUID bytes.
+    pub fn raw_hex(self) -> String {
+        let mut bytes = [0u8; 16];
+        bytes[0..4].copy_from_slice(&self.data1.to_le_bytes());
+        bytes[4..6].copy_from_slice(&self.data2.to_le_bytes());
+        bytes[6..8].copy_from_slice(&self.data3.to_le_bytes());
+        bytes[8..16].copy_from_slice(&self.data4);
+        let mut out = String::with_capacity(32);
+        for b in bytes {
+            use std::fmt::Write;
+            let _ = write!(out, "{b:02x}");
+        }
+        out
+    }
+
+    /// Classic SDL2 Windows USB controller GUID derived from `(vid, pid)`.
+    pub fn sdl_usb_hex(self) -> String {
+        let (vid, pid) = self.vid_pid();
+        format!(
+            "03000000{:02x}{:02x}0000{:02x}{:02x}000000000000",
+            vid & 0xFF,
+            vid >> 8,
+            pid & 0xFF,
+            pid >> 8
+        )
+    }
+}
+
+// ---------------------------------------------------------------------------
+// IsXInputDevice HID path helpers (zero WMI / COM overhead)
+// ---------------------------------------------------------------------------
+
+/// Returns `true` if a Windows Raw Input / HID device path belongs to an XInput
+/// interface (contains `"IG_"`, case-insensitive).
+#[inline]
+pub fn is_xinput_device_path(path: &str) -> bool {
+    path.as_bytes()
+        .windows(3)
+        .any(|w| w.eq_ignore_ascii_case(b"IG_"))
+}
+
+fn parse_hex_tag_u16(path: &str, tag: &[u8]) -> Option<u16> {
+    let bytes = path.as_bytes();
+    let total = tag.len() + 4;
+    if bytes.len() < total {
+        return None;
+    }
+    for i in 0..=bytes.len() - total {
+        if bytes[i..i + tag.len()].eq_ignore_ascii_case(tag) {
+            let hex_slice = &bytes[i + tag.len()..i + total];
+            if let Ok(s) = std::str::from_utf8(hex_slice)
+                && let Ok(val) = u16::from_str_radix(s, 16)
+            {
+                return Some(val);
+            }
+        }
+    }
+    None
+}
+
+/// Parses `VID_xxxx` and `PID_xxxx` (4 ASCII hex digits each, case-insensitive)
+/// from a Windows HID device path.
+pub fn parse_hid_vid_pid_from_device_path(path: &str) -> Option<(u16, u16)> {
+    let vid = parse_hex_tag_u16(path, b"VID_")?;
+    let pid = parse_hex_tag_u16(path, b"PID_")?;
+    Some((vid, pid))
+}
+
+/// Returns `Some((vid, pid))` if `path` identifies an XInput-capable HID device.
+pub fn extract_xinput_vid_pid(path: &str) -> Option<(u16, u16)> {
+    if is_xinput_device_path(path) {
+        parse_hid_vid_pid_from_device_path(path)
+    } else {
+        None
+    }
+}
+
+/// Returns `true` if a DirectInput device's `guidProduct` matches any known
+/// XInput `(vid, pid)` discovered via Raw Input.
+#[inline]
+pub fn is_xinput_guid(guid_product: RawGuid, xinput_vid_pids: &HashSet<(u16, u16)>) -> bool {
+    xinput_vid_pids.contains(&guid_product.vid_pid())
+}
+
+// ---------------------------------------------------------------------------
+// Axis ranges, normalization, and POV hat conversion
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DiAxisRange {
+    pub min: i32,
+    pub max: i32,
+}
+
+impl DiAxisRange {
+    pub const DEFAULT: Self = Self {
+        min: -32768,
+        max: 32767,
+    };
+}
+
+impl Default for DiAxisRange {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DiAxisCaps {
+    pub present: [bool; 8],
+    pub ranges: [DiAxisRange; 8],
+}
+
+impl DiAxisCaps {
+    /// Returns the sorted slot indices (`0..8`) of all present axes in `DIJOYSTATE`
+    /// order (`lX, lY, lZ, lRx, lRy, lRz, slider0, slider1`), matching SDL2's DirectInput
+    /// `a0, a1, ...` numbering.
+    pub fn sdl_axis_slots(&self) -> Vec<usize> {
+        self.present
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, &is_present)| is_present.then_some(idx))
+            .collect()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DiRawState {
+    pub axes: [i32; 8],
+    pub povs: [u32; 4],
+    pub buttons: [u8; 32],
+}
+
+impl Default for DiRawState {
+    fn default() -> Self {
+        Self {
+            axes: [0; 8],
+            povs: [u32::MAX; 4],
+            buttons: [0; 32],
+        }
+    }
+}
+
+/// Normalizes a raw DirectInput axis reading into `-32768..=32767` with no artificial
+/// deadzone. Handles `-32768..=32767` directly, symmetric ranges (e.g., `-1000..=1000`)
+/// preserving exact `0`, and unsigned ranges (e.g., `0..=65535`, `0..=255`).
+#[inline]
+pub fn normalize_axis_signed(raw: i32, range: DiAxisRange) -> i16 {
+    if range.min >= range.max {
+        return 0;
+    }
+    if range.min == -32768 && range.max == 32767 {
+        return raw.clamp(-32768, 32767) as i16;
+    }
+    let clamped = raw.clamp(range.min, range.max);
+    if i64::from(range.min) == -i64::from(range.max) {
+        let norm = f64::from(clamped) / f64::from(range.max);
+        let scaled = if norm >= 0.0 {
+            norm * 32767.0
+        } else {
+            norm * 32768.0
+        };
+        scaled.round().clamp(-32768.0, 32767.0) as i16
+    } else {
+        let span = f64::from(range.max) - f64::from(range.min);
+        let t = (f64::from(clamped) - f64::from(range.min)) / span;
+        (t * 65535.0 - 32768.0).round().clamp(-32768.0, 32767.0) as i16
+    }
+}
+
+/// Inverts a signed 16-bit axis without overflowing `i16::MIN` (`-32768 -> 32767`).
+/// Matches `padwarp`'s XInput up-positive Y-axis convention (same transform as `virtual_pad.rs`).
+#[inline]
+pub fn invert_i16_axis(v: i16) -> i16 {
+    (-(i32::from(v))).clamp(-32768, 32767) as i16
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HalfAxis {
+    Positive,
+    Negative,
+}
+
+/// Normalizes a DirectInput trigger axis reading into `0..=255` with no artificial deadzone.
+pub fn normalize_axis_trigger(
+    raw: i32,
+    range: DiAxisRange,
+    half: Option<HalfAxis>,
+    inverted: bool,
+) -> u8 {
+    if range.min >= range.max {
+        return 0;
+    }
+    match half {
+        None => {
+            let clamped = raw.clamp(range.min, range.max);
+            let span = f64::from(range.max) - f64::from(range.min);
+            let t = (f64::from(clamped) - f64::from(range.min)) / span;
+            let val = (t * 255.0).round().clamp(0.0, 255.0) as u8;
+            if inverted { 255 - val } else { val }
+        }
+        Some(HalfAxis::Positive) => {
+            let mut s = normalize_axis_signed(raw, range);
+            if inverted {
+                s = invert_i16_axis(s);
+            }
+            if s > 0 {
+                ((f64::from(s) / 32767.0) * 255.0).round().clamp(0.0, 255.0) as u8
+            } else {
+                0
+            }
+        }
+        Some(HalfAxis::Negative) => {
+            let mut s = normalize_axis_signed(raw, range);
+            if inverted {
+                s = invert_i16_axis(s);
+            }
+            if s < 0 {
+                ((f64::from(-(i32::from(s))) / 32768.0) * 255.0)
+                    .round()
+                    .clamp(0.0, 255.0) as u8
+            } else {
+                0
+            }
+        }
+    }
+}
+
+/// Converts a DirectInput POV hat value (hundredths of a degree, clockwise from North)
+/// into `BTN_DPAD_*` flags. Handles both `0xFFFF` and `0xFFFFFFFF` centered sentinels.
+#[inline]
+pub fn pov_to_dpad_buttons(pov: u32) -> u16 {
+    if (pov & 0xFFFF) == 0xFFFF || pov >= 36000 {
+        return 0;
+    }
+    match pov {
+        0..=2249 | 33750..=35999 => BTN_DPAD_UP,
+        2250..=6749 => BTN_DPAD_UP | BTN_DPAD_RIGHT,
+        6750..=11249 => BTN_DPAD_RIGHT,
+        11250..=15749 => BTN_DPAD_DOWN | BTN_DPAD_RIGHT,
+        15750..=20249 => BTN_DPAD_DOWN,
+        20250..=24749 => BTN_DPAD_DOWN | BTN_DPAD_LEFT,
+        24750..=29249 => BTN_DPAD_LEFT,
+        29250..=33749 => BTN_DPAD_UP | BTN_DPAD_LEFT,
+        _ => 0,
+    }
+}
+
+/// Returns `true` if `pov` includes any direction bit in an SDL2 hat mask
+/// (`1` = Up, `2` = Right, `4` = Down, `8` = Left).
+#[inline]
+pub fn pov_matches_sdl_mask(pov: u32, sdl_mask: u8) -> bool {
+    let bits = pov_to_dpad_buttons(pov);
+    (sdl_mask & 1 != 0 && bits & BTN_DPAD_UP != 0)
+        || (sdl_mask & 2 != 0 && bits & BTN_DPAD_RIGHT != 0)
+        || (sdl_mask & 4 != 0 && bits & BTN_DPAD_DOWN != 0)
+        || (sdl_mask & 8 != 0 && bits & BTN_DPAD_LEFT != 0)
+}
+
+// ---------------------------------------------------------------------------
+// SDL2 gamecontrollerdb.txt mapping parser, built-in profiles & fallback
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InputSource {
+    Button(u8),
+    Axis {
+        index: u8,
+        half: Option<HalfAxis>,
+        inverted: bool,
+    },
+    Hat {
+        hat: u8,
+        mask: u8,
+    },
+}
+
+fn parse_input_source(raw: &str) -> Option<InputSource> {
+    let mut s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+
+    let mut inverted = false;
+    if let Some(stripped) = s.strip_suffix('~') {
+        inverted = true;
+        s = stripped;
+    }
+
+    let mut half = None;
+    if let Some(stripped) = s.strip_prefix('+') {
+        half = Some(HalfAxis::Positive);
+        s = stripped;
+    } else if let Some(stripped) = s.strip_prefix('-') {
+        half = Some(HalfAxis::Negative);
+        s = stripped;
+    }
+
+    if let Some(rest) = s.strip_prefix('b') {
+        let index = rest.parse::<u8>().ok()?;
+        return Some(InputSource::Button(index));
+    }
+    if let Some(rest) = s.strip_prefix('a') {
+        let index = rest.parse::<u8>().ok()?;
+        return Some(InputSource::Axis {
+            index,
+            half,
+            inverted,
+        });
+    }
+    if let Some(rest) = s.strip_prefix('h') {
+        let (hat_s, mask_s) = rest.split_once('.')?;
+        let hat = hat_s.parse::<u8>().ok()?;
+        let mask = mask_s.parse::<u8>().ok()?;
+        return Some(InputSource::Hat { hat, mask });
+    }
+    None
+}
+
+/// Extracts `(vid, pid)` from a 32-char lowercase SDL2 USB controller GUID
+/// (`0300xxxx<vid_le>0000<pid_le>0000...`, supporting both classic `03000000` and
+/// SDL 2.26+ CRC-prefixed `0300xxxx` entries).
+fn parse_sdl_usb_vid_pid(guid_hex: &str) -> Option<(u16, u16)> {
+    if guid_hex.len() != 32 || !guid_hex.starts_with("0300") {
+        return None;
+    }
+    if &guid_hex[12..16] != "0000" || &guid_hex[20..24] != "0000" {
+        return None;
+    }
+    let vid = u16::from_str_radix(&guid_hex[8..12], 16).ok()?.swap_bytes();
+    let pid = u16::from_str_radix(&guid_hex[16..20], 16).ok()?.swap_bytes();
+    Some((vid, pid))
+}
+
+#[derive(Debug, Clone)]
+pub struct ControllerMapping {
+    pub guid: String,
+    pub vid_pid: Option<(u16, u16)>,
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    pub name: String,
+    buttons: Vec<(InputSource, u16)>,
+    left_trigger: Option<InputSource>,
+    right_trigger: Option<InputSource>,
+    left_x: Option<InputSource>,
+    left_y: Option<InputSource>,
+    right_x: Option<InputSource>,
+    right_y: Option<InputSource>,
+}
+
+impl ControllerMapping {
+    /// Parses a single SDL2 `gamecontrollerdb.txt` line for Windows.
+    /// Returns `None` for comments, empty lines, malformed entries, or non-Windows platforms.
+    pub fn parse_sdl_line(line: &str) -> Option<Self> {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            return None;
+        }
+        let mut parts = trimmed.split(',');
+        let guid = parts.next()?.trim().to_ascii_lowercase();
+        let name = parts.next()?.trim().to_string();
+        if guid.len() != 32 || !guid.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+
+        let mut mapping = Self {
+            vid_pid: parse_sdl_usb_vid_pid(&guid),
+            guid,
+            name,
+            buttons: Vec::new(),
+            left_trigger: None,
+            right_trigger: None,
+            left_x: None,
+            left_y: None,
+            right_x: None,
+            right_y: None,
+        };
+
+        let mut has_any_binding = false;
+        for field in parts {
+            let field = field.trim();
+            if field.is_empty() {
+                continue;
+            }
+            let Some((key, val)) = field.split_once(':') else {
+                continue;
+            };
+            let key = key.trim();
+            let val = val.trim();
+
+            if key.eq_ignore_ascii_case("platform") {
+                if !val.eq_ignore_ascii_case("windows") {
+                    return None;
+                }
+                continue;
+            }
+
+            let Some(src) = parse_input_source(val) else {
+                continue;
+            };
+
+            let matched = match key {
+                "a" => {
+                    mapping.buttons.push((src, BTN_A));
+                    true
+                }
+                "b" => {
+                    mapping.buttons.push((src, BTN_B));
+                    true
+                }
+                "x" => {
+                    mapping.buttons.push((src, BTN_X));
+                    true
+                }
+                "y" => {
+                    mapping.buttons.push((src, BTN_Y));
+                    true
+                }
+                "leftshoulder" => {
+                    mapping.buttons.push((src, BTN_LB));
+                    true
+                }
+                "rightshoulder" => {
+                    mapping.buttons.push((src, BTN_RB));
+                    true
+                }
+                "back" => {
+                    mapping.buttons.push((src, BTN_BACK));
+                    true
+                }
+                "start" => {
+                    mapping.buttons.push((src, BTN_START));
+                    true
+                }
+                "guide" => {
+                    mapping.buttons.push((src, BTN_GUIDE));
+                    true
+                }
+                "leftstick" => {
+                    mapping.buttons.push((src, BTN_LS));
+                    true
+                }
+                "rightstick" => {
+                    mapping.buttons.push((src, BTN_RS));
+                    true
+                }
+                "dpup" => {
+                    mapping.buttons.push((src, BTN_DPAD_UP));
+                    true
+                }
+                "dpdown" => {
+                    mapping.buttons.push((src, BTN_DPAD_DOWN));
+                    true
+                }
+                "dpleft" => {
+                    mapping.buttons.push((src, BTN_DPAD_LEFT));
+                    true
+                }
+                "dpright" => {
+                    mapping.buttons.push((src, BTN_DPAD_RIGHT));
+                    true
+                }
+                "lefttrigger" => {
+                    mapping.left_trigger = Some(src);
+                    true
+                }
+                "righttrigger" => {
+                    mapping.right_trigger = Some(src);
+                    true
+                }
+                "leftx" => {
+                    mapping.left_x = Some(src);
+                    true
+                }
+                "lefty" => {
+                    mapping.left_y = Some(src);
+                    true
+                }
+                "rightx" => {
+                    mapping.right_x = Some(src);
+                    true
+                }
+                "righty" => {
+                    mapping.right_y = Some(src);
+                    true
+                }
+                _ => false,
+            };
+            if matched {
+                has_any_binding = true;
+            }
+        }
+
+        has_any_binding.then_some(mapping)
+    }
+
+    fn resolve_axis(
+        raw: &DiRawState,
+        caps: &DiAxisCaps,
+        slots: &[usize],
+        index: u8,
+    ) -> (i32, DiAxisRange) {
+        let slot = slots
+            .get(usize::from(index))
+            .copied()
+            .unwrap_or(usize::from(index));
+        if slot < 8 {
+            (raw.axes[slot], caps.ranges[slot])
+        } else {
+            (0, DiAxisRange::DEFAULT)
+        }
+    }
+
+    fn eval_button(src: InputSource, raw: &DiRawState, caps: &DiAxisCaps, slots: &[usize]) -> bool {
+        match src {
+            InputSource::Button(idx) => raw
+                .buttons
+                .get(usize::from(idx))
+                .is_some_and(|&v| (v & 0x80) != 0),
+            InputSource::Hat { hat, mask } => raw
+                .povs
+                .get(usize::from(hat))
+                .is_some_and(|&pov| pov_matches_sdl_mask(pov, mask)),
+            InputSource::Axis {
+                index,
+                half,
+                inverted,
+            } => {
+                let (val, range) = Self::resolve_axis(raw, caps, slots, index);
+                let mut s = normalize_axis_signed(val, range);
+                if inverted {
+                    s = invert_i16_axis(s);
+                }
+                match half {
+                    Some(HalfAxis::Negative) => s < -16384,
+                    _ => s > 16384,
+                }
+            }
+        }
+    }
+
+    fn eval_trigger(src: InputSource, raw: &DiRawState, caps: &DiAxisCaps, slots: &[usize]) -> u8 {
+        match src {
+            InputSource::Button(idx) => {
+                if raw
+                    .buttons
+                    .get(usize::from(idx))
+                    .is_some_and(|&v| (v & 0x80) != 0)
+                {
+                    255
+                } else {
+                    0
+                }
+            }
+            InputSource::Hat { hat, mask } => {
+                if raw
+                    .povs
+                    .get(usize::from(hat))
+                    .is_some_and(|&pov| pov_matches_sdl_mask(pov, mask))
+                {
+                    255
+                } else {
+                    0
+                }
+            }
+            InputSource::Axis {
+                index,
+                half,
+                inverted,
+            } => {
+                let (val, range) = Self::resolve_axis(raw, caps, slots, index);
+                normalize_axis_trigger(val, range, half, inverted)
+            }
+        }
+    }
+
+    fn eval_stick(
+        src: InputSource,
+        raw: &DiRawState,
+        caps: &DiAxisCaps,
+        slots: &[usize],
+        invert_default: bool,
+    ) -> i16 {
+        match src {
+            InputSource::Axis {
+                index,
+                half,
+                inverted,
+            } => {
+                let (val, range) = Self::resolve_axis(raw, caps, slots, index);
+                let mut s = match half {
+                    None => normalize_axis_signed(val, range),
+                    Some(h) => {
+                        let mag = normalize_axis_trigger(val, range, Some(h), false);
+                        ((f64::from(mag) / 255.0) * 32767.0).round() as i16
+                    }
+                };
+                if invert_default ^ inverted {
+                    s = invert_i16_axis(s);
+                }
+                s
+            }
+            _ => 0,
+        }
+    }
+
+    /// Maps a raw DirectInput state into `padwarp`'s XInput-convention `GamepadState`.
+    /// DirectInput and SDL Y-axes are down-positive, so `left_y`/`right_y` are inverted
+    /// unless overridden with a trailing `~` in the binding.
+    pub fn apply(&self, raw: &DiRawState, caps: &DiAxisCaps) -> GamepadState {
+        let slots = caps.sdl_axis_slots();
+        let mut buttons = 0u16;
+        for &(src, mask) in &self.buttons {
+            if Self::eval_button(src, raw, caps, &slots) {
+                buttons |= mask;
+            }
+        }
+
+        let lt = self
+            .left_trigger
+            .map_or(0, |s| Self::eval_trigger(s, raw, caps, &slots));
+        let rt = self
+            .right_trigger
+            .map_or(0, |s| Self::eval_trigger(s, raw, caps, &slots));
+        let lx = self
+            .left_x
+            .map_or(0, |s| Self::eval_stick(s, raw, caps, &slots, false));
+        let ly = self
+            .left_y
+            .map_or(0, |s| Self::eval_stick(s, raw, caps, &slots, true));
+        let rx = self
+            .right_x
+            .map_or(0, |s| Self::eval_stick(s, raw, caps, &slots, false));
+        let ry = self
+            .right_y
+            .map_or(0, |s| Self::eval_stick(s, raw, caps, &slots, true));
+
+        GamepadState {
+            buttons,
+            lt,
+            rt,
+            lx,
+            ly,
+            rx,
+            ry,
+        }
+    }
+}
+
+/// Generic fallback mapper for unknown DirectInput USB gamepads.
+///
+/// Follows the standard 12-button PS2-style USB DirectInput layout:
+/// - Face buttons: `b0` = Y (Triangle), `b1` = B (Circle), `b2` = A (Cross), `b3` = X (Square)
+/// - Shoulders/triggers: `b4` = LB, `b5` = RB, `b6` = LT (255), `b7` = RT (255)
+/// - System/sticks: `b8` = Back/Select, `b9` = Start, `b10` = LS, `b11` = RS, `b12` = Guide
+/// - POV hat 0 (`rgdwPOV[0]`) -> D-Pad bitmask
+/// - Left stick: `lX` / `lY` (Y inverted to match XInput up-positive)
+/// - Right stick: prefers `lZ`/`lRz` (most 4-axis USB pads), falls back to `lRx`/`lRy`,
+///   then `lZ`/`lRx` or `lRx`/`lRz` (Y inverted to match XInput up-positive).
+/// - Unused analog axes are never blindly bound to triggers to prevent stuck 50% triggers.
+pub fn map_generic_fallback(raw: &DiRawState, caps: &DiAxisCaps) -> GamepadState {
+    let pressed = |idx: usize| -> bool { (raw.buttons[idx] & 0x80) != 0 };
+
+    let mut buttons = pov_to_dpad_buttons(raw.povs[0]);
+    if pressed(0) { buttons |= BTN_Y; }
+    if pressed(1) { buttons |= BTN_B; }
+    if pressed(2) { buttons |= BTN_A; }
+    if pressed(3) { buttons |= BTN_X; }
+    if pressed(4) { buttons |= BTN_LB; }
+    if pressed(5) { buttons |= BTN_RB; }
+    if pressed(8) { buttons |= BTN_BACK; }
+    if pressed(9) { buttons |= BTN_START; }
+    if pressed(10) { buttons |= BTN_LS; }
+    if pressed(11) { buttons |= BTN_RS; }
+    if pressed(12) { buttons |= BTN_GUIDE; }
+
+    let lt = if pressed(6) { 255 } else { 0 };
+    let rt = if pressed(7) { 255 } else { 0 };
+
+    let any_axis = caps.present.iter().any(|&p| p);
+    let lx = if !any_axis || caps.present[AXIS_X] {
+        normalize_axis_signed(raw.axes[AXIS_X], caps.ranges[AXIS_X])
+    } else {
+        0
+    };
+    let ly = if !any_axis || caps.present[AXIS_Y] {
+        invert_i16_axis(normalize_axis_signed(
+            raw.axes[AXIS_Y],
+            caps.ranges[AXIS_Y],
+        ))
+    } else {
+        0
+    };
+
+    let right_pair = if caps.present[AXIS_Z] && caps.present[AXIS_RZ] {
+        Some((AXIS_Z, AXIS_RZ))
+    } else if caps.present[AXIS_RX] && caps.present[AXIS_RY] {
+        Some((AXIS_RX, AXIS_RY))
+    } else if caps.present[AXIS_Z] && caps.present[AXIS_RX] {
+        Some((AXIS_Z, AXIS_RX))
+    } else if caps.present[AXIS_RX] && caps.present[AXIS_RZ] {
+        Some((AXIS_RX, AXIS_RZ))
+    } else if !any_axis {
+        Some((AXIS_Z, AXIS_RZ))
+    } else {
+        None
+    };
+
+    let (rx, ry) = if let Some((rx_slot, ry_slot)) = right_pair {
+        (
+            normalize_axis_signed(raw.axes[rx_slot], caps.ranges[rx_slot]),
+            invert_i16_axis(normalize_axis_signed(
+                raw.axes[ry_slot],
+                caps.ranges[ry_slot],
+            )),
+        )
+    } else {
+        (0, 0)
+    };
+
+    GamepadState {
+        buttons,
+        lt,
+        rt,
+        lx,
+        ly,
+        rx,
+        ry,
+    }
+}
+
+/// Embedded Windows DirectInput SDL2 controller mappings for popular non-XInput gamepads.
+const BUILTIN_SDL_MAPPINGS: &[&str] = &[
+    // Sony DualShock 4 v1
+    "030000004c050000c405000000000000,PS4 Controller,a:b1,b:b2,x:b0,y:b3,back:b8,guide:b12,start:b9,leftstick:b10,rightstick:b11,leftshoulder:b4,rightshoulder:b5,dpup:h0.1,dpdown:h0.4,dpleft:h0.8,dpright:h0.2,leftx:a0,lefty:a1,rightx:a2,righty:a5,lefttrigger:a3,righttrigger:a4,platform:Windows",
+    // Sony DualShock 4 v2
+    "030000004c050000cc09000000000000,PS4 Controller,a:b1,b:b2,x:b0,y:b3,back:b8,guide:b12,start:b9,leftstick:b10,rightstick:b11,leftshoulder:b4,rightshoulder:b5,dpup:h0.1,dpdown:h0.4,dpleft:h0.8,dpright:h0.2,leftx:a0,lefty:a1,rightx:a2,righty:a5,lefttrigger:a3,righttrigger:a4,platform:Windows",
+    // Sony DualShock 4 Wireless Adapter
+    "030000004c050000a00b000000000000,PS4 Wireless Adapter,a:b1,b:b2,x:b0,y:b3,back:b8,guide:b12,start:b9,leftstick:b10,rightstick:b11,leftshoulder:b4,rightshoulder:b5,dpup:h0.1,dpdown:h0.4,dpleft:h0.8,dpright:h0.2,leftx:a0,lefty:a1,rightx:a2,righty:a5,lefttrigger:a3,righttrigger:a4,platform:Windows",
+    // Sony DualSense
+    "030000004c050000e60c000000000000,PS5 Controller,a:b1,b:b2,x:b0,y:b3,back:b8,guide:b12,start:b9,leftstick:b10,rightstick:b11,leftshoulder:b4,rightshoulder:b5,dpup:h0.1,dpdown:h0.4,dpleft:h0.8,dpright:h0.2,leftx:a0,lefty:a1,rightx:a2,righty:a5,lefttrigger:a3,righttrigger:a4,platform:Windows",
+    // Sony DualSense Edge
+    "030000004c050000f20d000000000000,PS5 DualSense Edge,a:b1,b:b2,x:b0,y:b3,back:b8,guide:b12,start:b9,leftstick:b10,rightstick:b11,leftshoulder:b4,rightshoulder:b5,dpup:h0.1,dpdown:h0.4,dpleft:h0.8,dpright:h0.2,leftx:a0,lefty:a1,rightx:a2,righty:a5,lefttrigger:a3,righttrigger:a4,platform:Windows",
+    // Nintendo Switch Pro Controller
+    "030000007e0500000920000000000000,Nintendo Switch Pro Controller,a:b0,b:b1,x:b2,y:b3,back:b8,guide:b12,start:b9,leftstick:b10,rightstick:b11,leftshoulder:b4,rightshoulder:b5,lefttrigger:b6,righttrigger:b7,dpup:h0.1,dpdown:h0.4,dpleft:h0.8,dpright:h0.2,leftx:a0,lefty:a1,rightx:a2,righty:a3,platform:Windows",
+    // Logitech Dual Action / F310 (DirectInput mode)
+    "030000006d04000016c2000000000000,Logitech Dual Action,a:b1,b:b2,x:b0,y:b3,back:b8,start:b9,leftstick:b10,rightstick:b11,leftshoulder:b4,rightshoulder:b5,lefttrigger:b6,righttrigger:b7,dpup:h0.1,dpdown:h0.4,dpleft:h0.8,dpright:h0.2,leftx:a0,lefty:a1,rightx:a2,righty:a3,platform:Windows",
+    // Logitech RumblePad 2 / F510 (DirectInput mode)
+    "030000006d04000018c2000000000000,Logitech RumblePad 2,a:b1,b:b2,x:b0,y:b3,back:b8,start:b9,leftstick:b10,rightstick:b11,leftshoulder:b4,rightshoulder:b5,lefttrigger:b6,righttrigger:b7,dpup:h0.1,dpdown:h0.4,dpleft:h0.8,dpright:h0.2,leftx:a0,lefty:a1,rightx:a2,righty:a3,platform:Windows",
+    // Logitech Cordless RumblePad 2 / F710 (DirectInput mode)
+    "030000006d04000019c2000000000000,Logitech Cordless RumblePad 2,a:b1,b:b2,x:b0,y:b3,back:b8,start:b9,leftstick:b10,rightstick:b11,leftshoulder:b4,rightshoulder:b5,lefttrigger:b6,righttrigger:b7,dpup:h0.1,dpdown:h0.4,dpleft:h0.8,dpright:h0.2,leftx:a0,lefty:a1,rightx:a2,righty:a3,platform:Windows",
+    // DragonRise Generic USB Joystick
+    "03000000790000000600000000000000,DragonRise Generic USB Joystick,a:b2,b:b1,x:b3,y:b0,back:b8,start:b9,leftstick:b10,rightstick:b11,leftshoulder:b4,rightshoulder:b5,lefttrigger:b6,righttrigger:b7,dpup:h0.1,dpdown:h0.4,dpleft:h0.8,dpright:h0.2,leftx:a0,lefty:a1,rightx:a2,righty:a3,platform:Windows",
+    // Twin USB Network Gamepad (0810:0001)
+    "03000000100800000100000000000000,Twin USB Gamepad,a:b2,b:b1,x:b3,y:b0,back:b8,start:b9,leftstick:b10,rightstick:b11,leftshoulder:b6,rightshoulder:b7,lefttrigger:b4,righttrigger:b5,dpup:h0.1,dpdown:h0.4,dpleft:h0.8,dpright:h0.2,leftx:a0,lefty:a1,rightx:a2,righty:a3,platform:Windows",
+    // Twin USB Network Gamepad (0810:0003)
+    "03000000100800000300000000000000,Twin USB Gamepad,a:b2,b:b1,x:b3,y:b0,back:b8,start:b9,leftstick:b10,rightstick:b11,leftshoulder:b6,rightshoulder:b7,lefttrigger:b4,righttrigger:b5,dpup:h0.1,dpdown:h0.4,dpleft:h0.8,dpright:h0.2,leftx:a0,lefty:a1,rightx:a2,righty:a3,platform:Windows",
+    // ShanWan PS3/PC Gamepad
+    "03000000632500002605000000000000,ShanWan PS3/PC Gamepad,a:b2,b:b1,x:b3,y:b0,back:b8,start:b9,leftstick:b10,rightstick:b11,leftshoulder:b4,rightshoulder:b5,lefttrigger:b6,righttrigger:b7,dpup:h0.1,dpdown:h0.4,dpleft:h0.8,dpright:h0.2,leftx:a0,lefty:a1,rightx:a2,righty:a3,platform:Windows",
+];
+
+pub struct MappingDb {
+    user_mappings: Vec<ControllerMapping>,
+    builtin_mappings: Vec<ControllerMapping>,
+}
+
+impl MappingDb {
+    pub fn from_builtin_and_custom(extra_config: Option<&str>) -> Self {
+        let mut user_mappings = Vec::new();
+        if let Some(cfg) = extra_config {
+            for line in cfg.lines() {
+                if let Some(m) = ControllerMapping::parse_sdl_line(line) {
+                    user_mappings.push(m);
+                }
+            }
+        }
+        let builtin_mappings = BUILTIN_SDL_MAPPINGS
+            .iter()
+            .filter_map(|line| ControllerMapping::parse_sdl_line(line))
+            .collect();
+        Self {
+            user_mappings,
+            builtin_mappings,
+        }
+    }
+
+    fn find_in<'a>(
+        list: &'a [ControllerMapping],
+        raw_hex: &str,
+        sdl_hex: &str,
+        vid_pid: (u16, u16),
+    ) -> Option<&'a ControllerMapping> {
+        if let Some(exact) = list
+            .iter()
+            .find(|m| m.guid == raw_hex || m.guid == sdl_hex)
+        {
+            return Some(exact);
+        }
+        if vid_pid != (0, 0) {
+            return list.iter().find(|m| m.vid_pid == Some(vid_pid));
+        }
+        None
+    }
+
+    /// Looks up a controller mapping by exact GUID (raw or SDL USB GUID) or `(vid, pid)`,
+    /// prioritizing user overrides from `SDL_GAMECONTROLLERCONFIG` over built-in profiles.
+    pub fn find(&self, product_guid: RawGuid) -> Option<&ControllerMapping> {
+        let raw_hex = product_guid.raw_hex();
+        let sdl_hex = product_guid.sdl_usb_hex();
+        let vid_pid = product_guid.vid_pid();
+        Self::find_in(&self.user_mappings, &raw_hex, &sdl_hex, vid_pid)
+            .or_else(|| Self::find_in(&self.builtin_mappings, &raw_hex, &sdl_hex, vid_pid))
+    }
+
+    #[cfg(test)]
+    pub fn map_state(
+        &self,
+        product_guid: RawGuid,
+        raw: &DiRawState,
+        caps: &DiAxisCaps,
+    ) -> GamepadState {
+        if let Some(mapping) = self.find(product_guid) {
+            mapping.apply(raw, caps)
+        } else {
+            map_generic_fallback(raw, caps)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Windows DirectInput8 backend (background-capable, zero external DLLs)
+// ---------------------------------------------------------------------------
+#[cfg(target_os = "windows")]
+mod win {
+    use super::*;
+    use crate::protocol::RumbleState;
+    use std::collections::HashMap;
+    use std::ffi::c_void;
+    use std::mem::{offset_of, size_of};
+    use windows::Win32::Devices::HumanInterfaceDevice::{
+        DI8DEVCLASS_GAMECTRL, DIDATAFORMAT, DIDEVICEINSTANCEW, DIDEVICEOBJECTINSTANCEW,
+        DIDF_ABSAXIS, DIDFT_ABSAXIS, DIDFT_ANYINSTANCE, DIDFT_AXIS, DIDFT_BUTTON, DIDFT_POV,
+        DIEDFL_ATTACHEDONLY, DIENUM_CONTINUE, DIERR_INPUTLOST, DIERR_NOTACQUIRED, DIERR_UNPLUGGED,
+        DIJOYSTATE, DIOBJECTDATAFORMAT, DIPH_BYID, DIPH_DEVICE, DIPROPAXISMODE_ABS, DIPROPDWORD,
+        DIPROPHEADER, DIPROPRANGE, DIRECTINPUT_VERSION, DISCL_BACKGROUND, DISCL_NONEXCLUSIVE,
+        DirectInput8Create, GUID_POV, GUID_RxAxis, GUID_RyAxis, GUID_RzAxis, GUID_Slider,
+        GUID_XAxis, GUID_YAxis, GUID_ZAxis, IDirectInput8W, IDirectInputDevice8W,
+    };
+    use windows::Win32::Foundation::{HINSTANCE, HWND};
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::UI::Input::{
+        GetRawInputDeviceInfoW, GetRawInputDeviceList, RAWINPUTDEVICELIST, RID_DEVICE_INFO,
+        RIDI_DEVICEINFO, RIDI_DEVICENAME, RIM_TYPEHID,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DestroyWindow, WINDOW_EX_STYLE, WS_OVERLAPPED,
+    };
+    use windows::core::{BOOL, GUID, HRESULT, IUnknown, Interface, PCWSTR, w};
+
+    const DIDFT_OPTIONAL: u32 = 0x8000_0000;
+
+    // DirectInput MAKEDIPROP(n) passes small integer values cast to `*const GUID` rather than
+    // pointers to 16-byte GUID structs.
+    const DIPROP_AXISMODE_PTR: *const GUID = 2usize as *const GUID;
+    const DIPROP_RANGE_PTR: *const GUID = 4usize as *const GUID;
+    const DIPROP_DEADZONE_PTR: *const GUID = 5usize as *const GUID;
+    const DIPROP_SATURATION_PTR: *const GUID = 6usize as *const GUID;
+
+    const DIJOY_NUM_OBJS: usize = 8 + 4 + 32;
+
+    fn guid_to_raw(g: GUID) -> RawGuid {
+        RawGuid {
+            data1: g.data1,
+            data2: g.data2,
+            data3: g.data3,
+            data4: g.data4,
+        }
+    }
+
+    fn raw_to_guid(r: RawGuid) -> GUID {
+        GUID {
+            data1: r.data1,
+            data2: r.data2,
+            data3: r.data3,
+            data4: r.data4,
+        }
+    }
+
+    fn utf16_to_string(buf: &[u16]) -> String {
+        let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        String::from_utf16_lossy(&buf[..len]).trim().to_string()
+    }
+
+    fn build_joystick_objects() -> [DIOBJECTDATAFORMAT; DIJOY_NUM_OBJS] {
+        let mut objs = [DIOBJECTDATAFORMAT::default(); DIJOY_NUM_OBJS];
+        let axis_defs: [(&GUID, usize); 8] = [
+            (&GUID_XAxis, offset_of!(DIJOYSTATE, lX)),
+            (&GUID_YAxis, offset_of!(DIJOYSTATE, lY)),
+            (&GUID_ZAxis, offset_of!(DIJOYSTATE, lZ)),
+            (&GUID_RxAxis, offset_of!(DIJOYSTATE, lRx)),
+            (&GUID_RyAxis, offset_of!(DIJOYSTATE, lRy)),
+            (&GUID_RzAxis, offset_of!(DIJOYSTATE, lRz)),
+            (&GUID_Slider, offset_of!(DIJOYSTATE, rglSlider)),
+            (
+                &GUID_Slider,
+                offset_of!(DIJOYSTATE, rglSlider) + size_of::<i32>(),
+            ),
+        ];
+
+        for (i, (guid, ofs)) in axis_defs.into_iter().enumerate() {
+            objs[i] = DIOBJECTDATAFORMAT {
+                pguid: guid,
+                dwOfs: ofs as u32,
+                dwType: DIDFT_AXIS | DIDFT_ANYINSTANCE | DIDFT_OPTIONAL,
+                dwFlags: 0,
+            };
+        }
+
+        let pov_base = offset_of!(DIJOYSTATE, rgdwPOV);
+        for i in 0..4 {
+            objs[8 + i] = DIOBJECTDATAFORMAT {
+                pguid: &GUID_POV,
+                dwOfs: (pov_base + i * size_of::<u32>()) as u32,
+                dwType: DIDFT_POV | DIDFT_ANYINSTANCE | DIDFT_OPTIONAL,
+                dwFlags: 0,
+            };
+        }
+
+        let btn_base = offset_of!(DIJOYSTATE, rgbButtons);
+        for i in 0..32 {
+            objs[12 + i] = DIOBJECTDATAFORMAT {
+                pguid: core::ptr::null(),
+                dwOfs: (btn_base + i) as u32,
+                dwType: DIDFT_BUTTON | DIDFT_ANYINSTANCE | DIDFT_OPTIONAL,
+                dwFlags: 0,
+            };
+        }
+
+        objs
+    }
+
+    /// Queries the Windows Raw Input device list for HID devices containing `"IG_"`
+    /// and returns their `(vid, pid)` pairs for fast XInput deduplication without WMI.
+    fn query_xinput_vid_pids() -> HashSet<(u16, u16)> {
+        let mut xinput_ids = HashSet::new();
+        let entry_size = size_of::<RAWINPUTDEVICELIST>() as u32;
+        let mut count = 0u32;
+
+        let res = unsafe { GetRawInputDeviceList(None, &mut count, entry_size) };
+        if res == u32::MAX || count == 0 {
+            return xinput_ids;
+        }
+
+        let mut list = vec![RAWINPUTDEVICELIST::default(); count as usize];
+        let filled =
+            unsafe { GetRawInputDeviceList(Some(list.as_mut_ptr()), &mut count, entry_size) };
+        if filled == u32::MAX {
+            return xinput_ids;
+        }
+        list.truncate(filled as usize);
+
+        for item in list {
+            if item.dwType != RIM_TYPEHID {
+                continue;
+            }
+            let handle = Some(item.hDevice);
+
+            let mut name_len = 0u32;
+            if unsafe {
+                GetRawInputDeviceInfoW(handle, RIDI_DEVICENAME, None, &mut name_len)
+            } == u32::MAX
+                || name_len == 0
+            {
+                continue;
+            }
+
+            let mut name_buf = vec![0u16; name_len as usize];
+            if unsafe {
+                GetRawInputDeviceInfoW(
+                    handle,
+                    RIDI_DEVICENAME,
+                    Some(name_buf.as_mut_ptr().cast::<c_void>()),
+                    &mut name_len,
+                )
+            } == u32::MAX
+            {
+                continue;
+            }
+
+            let path = utf16_to_string(&name_buf);
+            if !is_xinput_device_path(&path) {
+                continue;
+            }
+            if let Some(vp) = extract_xinput_vid_pid(&path) {
+                xinput_ids.insert(vp);
+            }
+
+            let mut info = RID_DEVICE_INFO {
+                cbSize: size_of::<RID_DEVICE_INFO>() as u32,
+                ..Default::default()
+            };
+            let mut info_size = size_of::<RID_DEVICE_INFO>() as u32;
+            if unsafe {
+                GetRawInputDeviceInfoW(
+                    handle,
+                    RIDI_DEVICEINFO,
+                    Some((&mut info as *mut RID_DEVICE_INFO).cast::<c_void>()),
+                    &mut info_size,
+                )
+            } != u32::MAX
+                && info.dwType == RIM_TYPEHID
+            {
+                let hid = unsafe { info.Anonymous.hid };
+                let vp = (hid.dwVendorId as u16, hid.dwProductId as u16);
+                if vp != (0, 0) {
+                    xinput_ids.insert(vp);
+                }
+            }
+        }
+
+        xinput_ids
+    }
+
+    struct EnumeratedDevice {
+        instance_guid: RawGuid,
+        product_guid: RawGuid,
+        name: String,
+    }
+
+    unsafe extern "system" fn enum_devices_callback(
+        lpddi: *mut DIDEVICEINSTANCEW,
+        pvref: *mut c_void,
+    ) -> BOOL {
+        if lpddi.is_null() || pvref.is_null() {
+            return BOOL(DIENUM_CONTINUE as i32);
+        }
+        unsafe {
+            let inst = &*lpddi;
+            let list = &mut *(pvref.cast::<Vec<EnumeratedDevice>>());
+            let mut name = utf16_to_string(&inst.tszInstanceName);
+            if name.is_empty() {
+                name = utf16_to_string(&inst.tszProductName);
+            }
+            if name.is_empty() {
+                name = "DirectInput Gamepad".to_string();
+            }
+            list.push(EnumeratedDevice {
+                instance_guid: guid_to_raw(inst.guidInstance),
+                product_guid: guid_to_raw(inst.guidProduct),
+                name,
+            });
+        }
+        BOOL(DIENUM_CONTINUE as i32)
+    }
+
+    struct AxisEnumContext<'a> {
+        device: &'a IDirectInputDevice8W,
+        caps: &'a mut DiAxisCaps,
+        slider_seen: usize,
+    }
+
+    fn axis_slot_for_object(
+        guid_type: GUID,
+        slider_seen: &mut usize,
+    ) -> Option<usize> {
+        if guid_type == GUID_XAxis {
+            Some(AXIS_X)
+        } else if guid_type == GUID_YAxis {
+            Some(AXIS_Y)
+        } else if guid_type == GUID_ZAxis {
+            Some(AXIS_Z)
+        } else if guid_type == GUID_RxAxis {
+            Some(AXIS_RX)
+        } else if guid_type == GUID_RyAxis {
+            Some(AXIS_RY)
+        } else if guid_type == GUID_RzAxis {
+            Some(AXIS_RZ)
+        } else if guid_type == GUID_Slider {
+            let slot = AXIS_SLIDER0 + *slider_seen;
+            *slider_seen += 1;
+            (slot <= AXIS_SLIDER1).then_some(slot)
+        } else {
+            None
+        }
+    }
+
+    unsafe extern "system" fn enum_objects_callback(
+        lpddoi: *mut DIDEVICEOBJECTINSTANCEW,
+        pvref: *mut c_void,
+    ) -> BOOL {
+        if lpddoi.is_null() || pvref.is_null() {
+            return BOOL(DIENUM_CONTINUE as i32);
+        }
+        unsafe {
+            let obj = &*lpddoi;
+            let ctx = &mut *(pvref.cast::<AxisEnumContext<'_>>());
+            let Some(slot) = axis_slot_for_object(obj.guidType, &mut ctx.slider_seen) else {
+                return BOOL(DIENUM_CONTINUE as i32);
+            };
+            ctx.caps.present[slot] = true;
+
+            let mut range = DIPROPRANGE {
+                diph: DIPROPHEADER {
+                    dwSize: size_of::<DIPROPRANGE>() as u32,
+                    dwHeaderSize: size_of::<DIPROPHEADER>() as u32,
+                    dwObj: obj.dwType,
+                    dwHow: DIPH_BYID,
+                },
+                lMin: -32768,
+                lMax: 32767,
+            };
+
+            if ctx
+                .device
+                .SetProperty(DIPROP_RANGE_PTR, &mut range.diph)
+                .is_ok()
+            {
+                ctx.caps.ranges[slot] = DiAxisRange {
+                    min: -32768,
+                    max: 32767,
+                };
+            } else if ctx
+                .device
+                .GetProperty(DIPROP_RANGE_PTR, &mut range.diph)
+                .is_ok()
+            {
+                ctx.caps.ranges[slot] = DiAxisRange {
+                    min: range.lMin,
+                    max: range.lMax,
+                };
+            } else {
+                ctx.caps.ranges[slot] = DiAxisRange::DEFAULT;
+            }
+        }
+        BOOL(DIENUM_CONTINUE as i32)
+    }
+
+    fn set_device_dword_prop(device: &IDirectInputDevice8W, prop: *const GUID, value: u32) {
+        let mut dw = DIPROPDWORD {
+            diph: DIPROPHEADER {
+                dwSize: size_of::<DIPROPDWORD>() as u32,
+                dwHeaderSize: size_of::<DIPROPHEADER>() as u32,
+                dwObj: 0,
+                dwHow: DIPH_DEVICE,
+            },
+            dwData: value,
+        };
+        let _ = unsafe { device.SetProperty(prop, &mut dw.diph) };
+    }
+
+    fn joystate_to_raw(js: &DIJOYSTATE) -> DiRawState {
+        DiRawState {
+            axes: [
+                js.lX,
+                js.lY,
+                js.lZ,
+                js.lRx,
+                js.lRy,
+                js.lRz,
+                js.rglSlider[0],
+                js.rglSlider[1],
+            ],
+            povs: js.rgdwPOV,
+            buttons: js.rgbButtons,
+        }
+    }
+
+    struct DiDevice {
+        device: IDirectInputDevice8W,
+        caps: DiAxisCaps,
+        mapping: Option<ControllerMapping>,
+    }
+
+    impl Drop for DiDevice {
+        fn drop(&mut self) {
+            let _ = unsafe { self.device.Unacquire() };
+        }
+    }
+
+    pub struct DiAddedDevice {
+        pub guid: RawGuid,
+        pub name: String,
+        pub profile: Option<String>,
+    }
+
+    pub struct DiEnumDiff {
+        pub added: Vec<DiAddedDevice>,
+        pub removed: Vec<RawGuid>,
+    }
+
+    pub enum PollOutcome {
+        State(GamepadState),
+        TransientSkip,
+        Disconnected,
+    }
+
+    pub struct DirectInputManager {
+        di: IDirectInput8W,
+        hwnd: HWND,
+        mappings: MappingDb,
+        devices: HashMap<RawGuid, DiDevice>,
+    }
+
+    impl Drop for DirectInputManager {
+        fn drop(&mut self) {
+            self.devices.clear();
+            if !self.hwnd.is_invalid() {
+                let _ = unsafe { DestroyWindow(self.hwnd) };
+            }
+        }
+    }
+
+    impl DirectInputManager {
+        pub fn new() -> Result<Self, String> {
+            let hmodule = unsafe { GetModuleHandleW(PCWSTR::null()) }
+                .map_err(|e| format!("GetModuleHandleW failed: {e}"))?;
+            let hinstance = HINSTANCE::from(hmodule);
+
+            // Use a hidden process-owned window for `SetCooperativeLevel` so DirectInput8
+            // works reliably even inside Windows Terminal / ConPTY where `GetConsoleWindow()`
+            // may return a pseudo-window handle and `NULL` fails with `E_HANDLE`.
+            let hwnd = unsafe {
+                CreateWindowExW(
+                    WINDOW_EX_STYLE(0),
+                    w!("STATIC"),
+                    w!("padwarp_dinput"),
+                    WS_OVERLAPPED,
+                    0,
+                    0,
+                    0,
+                    0,
+                    None,
+                    None,
+                    Some(hinstance),
+                    None,
+                )
+            }
+            .unwrap_or_default();
+
+            let mut raw_di: *mut c_void = core::ptr::null_mut();
+            let create_res = unsafe {
+                DirectInput8Create(
+                    hinstance,
+                    DIRECTINPUT_VERSION,
+                    &IDirectInput8W::IID,
+                    &mut raw_di,
+                    Option::<&IUnknown>::None,
+                )
+            };
+            if let Err(e) = create_res {
+                if !hwnd.is_invalid() {
+                    let _ = unsafe { DestroyWindow(hwnd) };
+                }
+                return Err(format!("DirectInput8Create failed: {e}"));
+            }
+            if raw_di.is_null() {
+                if !hwnd.is_invalid() {
+                    let _ = unsafe { DestroyWindow(hwnd) };
+                }
+                return Err("DirectInput8Create returned a null interface pointer".to_string());
+            }
+
+            let di = unsafe { IDirectInput8W::from_raw(raw_di) };
+            let custom_cfg = std::env::var("SDL_GAMECONTROLLERCONFIG").ok();
+            let mappings = MappingDb::from_builtin_and_custom(custom_cfg.as_deref());
+
+            Ok(Self {
+                di,
+                hwnd,
+                mappings,
+                devices: HashMap::new(),
+            })
+        }
+
+        fn open_device(&self, info: &EnumeratedDevice) -> Option<DiDevice> {
+            let guid = raw_to_guid(info.instance_guid);
+            let mut dev_opt: Option<IDirectInputDevice8W> = None;
+            unsafe {
+                self.di
+                    .CreateDevice(&guid, &mut dev_opt, Option::<&IUnknown>::None)
+                    .ok()?;
+            }
+            let device = dev_opt?;
+
+            let mut objs = build_joystick_objects();
+            let mut data_format = DIDATAFORMAT {
+                dwSize: size_of::<DIDATAFORMAT>() as u32,
+                dwObjSize: size_of::<DIOBJECTDATAFORMAT>() as u32,
+                dwFlags: DIDF_ABSAXIS,
+                dwDataSize: size_of::<DIJOYSTATE>() as u32,
+                dwNumObjs: objs.len() as u32,
+                rgodf: objs.as_mut_ptr(),
+            };
+            unsafe {
+                device.SetDataFormat(&mut data_format).ok()?;
+                device
+                    .SetCooperativeLevel(self.hwnd, DISCL_BACKGROUND | DISCL_NONEXCLUSIVE)
+                    .ok()?;
+            }
+
+            // Force absolute axes and remove driver-level deadzone/saturation so raw analog
+            // values reach the host PC untouched.
+            set_device_dword_prop(&device, DIPROP_AXISMODE_PTR, DIPROPAXISMODE_ABS);
+            set_device_dword_prop(&device, DIPROP_DEADZONE_PTR, 0);
+            set_device_dword_prop(&device, DIPROP_SATURATION_PTR, 10000);
+
+            let mut caps = DiAxisCaps::default();
+            let mut ctx = AxisEnumContext {
+                device: &device,
+                caps: &mut caps,
+                slider_seen: 0,
+            };
+            let _ = unsafe {
+                device.EnumObjects(
+                    Some(enum_objects_callback),
+                    (&mut ctx as *mut AxisEnumContext<'_>).cast::<c_void>(),
+                    DIDFT_ABSAXIS,
+                )
+            };
+
+            let _ = unsafe { device.Acquire() };
+            let mapping = self.mappings.find(info.product_guid).cloned();
+
+            Some(DiDevice {
+                device,
+                caps,
+                mapping,
+            })
+        }
+
+        pub fn enumerate(&mut self) -> DiEnumDiff {
+            let xinput_vid_pids = query_xinput_vid_pids();
+            let mut discovered: Vec<EnumeratedDevice> = Vec::new();
+            let _ = unsafe {
+                self.di.EnumDevices(
+                    DI8DEVCLASS_GAMECTRL,
+                    Some(enum_devices_callback),
+                    (&mut discovered as *mut Vec<EnumeratedDevice>).cast::<c_void>(),
+                    DIEDFL_ATTACHEDONLY,
+                )
+            };
+
+            discovered.retain(|d| !is_xinput_guid(d.product_guid, &xinput_vid_pids));
+            let present_guids: HashSet<RawGuid> =
+                discovered.iter().map(|d| d.instance_guid).collect();
+
+            let removed: Vec<RawGuid> = self
+                .devices
+                .keys()
+                .copied()
+                .filter(|g| !present_guids.contains(g))
+                .collect();
+            for guid in &removed {
+                self.devices.remove(guid);
+            }
+
+            let mut added = Vec::new();
+            for info in discovered {
+                if self.devices.contains_key(&info.instance_guid) {
+                    continue;
+                }
+                if let Some(dev) = self.open_device(&info) {
+                    let profile = dev.mapping.as_ref().map(|m| m.name.clone());
+                    self.devices.insert(info.instance_guid, dev);
+                    added.push(DiAddedDevice {
+                        guid: info.instance_guid,
+                        name: info.name,
+                        profile,
+                    });
+                }
+            }
+
+            DiEnumDiff { added, removed }
+        }
+
+        pub fn poll_device(&mut self, guid: RawGuid) -> PollOutcome {
+            let mut js = DIJOYSTATE::default();
+            let state_size = size_of::<DIJOYSTATE>() as u32;
+            let unplugged = HRESULT(DIERR_UNPLUGGED);
+
+            let outcome = {
+                let Some(dev) = self.devices.get(&guid) else {
+                    return PollOutcome::Disconnected;
+                };
+
+                let mut read_once = || -> windows::core::Result<()> {
+                    if let Err(e) = unsafe { dev.device.Poll() }
+                        && (e.code() == DIERR_INPUTLOST || e.code() == DIERR_NOTACQUIRED)
+                    {
+                        unsafe { dev.device.Acquire()? };
+                        let _ = unsafe { dev.device.Poll() };
+                    }
+                    unsafe {
+                        dev.device
+                            .GetDeviceState(state_size, (&mut js as *mut DIJOYSTATE).cast::<c_void>())
+                    }
+                };
+
+                let result = match read_once() {
+                    Ok(()) => Ok(()),
+                    Err(e) if e.code() == DIERR_INPUTLOST || e.code() == DIERR_NOTACQUIRED => {
+                        if let Err(acq_err) = unsafe { dev.device.Acquire() } {
+                            Err(acq_err)
+                        } else {
+                            read_once()
+                        }
+                    }
+                    Err(e) => Err(e),
+                };
+
+                match result {
+                    Ok(()) => {
+                        let raw = joystate_to_raw(&js);
+                        let state = if let Some(ref mapping) = dev.mapping {
+                            mapping.apply(&raw, &dev.caps)
+                        } else {
+                            map_generic_fallback(&raw, &dev.caps)
+                        };
+                        PollOutcome::State(state)
+                    }
+                    Err(e) if e.code() == unplugged => PollOutcome::Disconnected,
+                    Err(_) => PollOutcome::TransientSkip,
+                }
+            };
+
+            if matches!(outcome, PollOutcome::Disconnected) {
+                self.devices.remove(&guid);
+            }
+            outcome
+        }
+
+        /// DirectInput Force Feedback requires `DISCL_EXCLUSIVE | DISCL_FOREGROUND`, whereas
+        /// `padwarp` intentionally acquires pads with `DISCL_NONEXCLUSIVE | DISCL_BACKGROUND`
+        /// so input keeps streaming when unfocused or minimized. Rumble requests on DirectInput
+        /// devices are safely ignored here without error; this hook keeps the API uniform with
+        /// XInput if opt-in FF support is added later.
+        pub fn set_rumble(&mut self, _guid: RawGuid, _rumble: RumbleState) {}
+    }
+}
+
+#[cfg(target_os = "windows")]
+pub use win::{DirectInputManager, PollOutcome};
+
+// ---------------------------------------------------------------------------
+// Cross-platform unit tests (run on both Linux and Windows)
+// ---------------------------------------------------------------------------
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn guid_from_vid_pid(vid: u16, pid: u16) -> RawGuid {
+        RawGuid {
+            data1: (u32::from(pid) << 16) | u32::from(vid),
+            data2: 0,
+            data3: 0,
+            data4: [0, 0, 0x50, 0x49, 0x44, 0x56, 0x49, 0x44],
+        }
+    }
+
+    #[test]
+    fn normalize_axis_signed_ranges_and_passthrough() {
+        assert_eq!(normalize_axis_signed(-32768, DiAxisRange::DEFAULT), -32768);
+        assert_eq!(normalize_axis_signed(0, DiAxisRange::DEFAULT), 0);
+        assert_eq!(normalize_axis_signed(32767, DiAxisRange::DEFAULT), 32767);
+        assert_eq!(normalize_axis_signed(-50000, DiAxisRange::DEFAULT), -32768);
+        assert_eq!(normalize_axis_signed(50000, DiAxisRange::DEFAULT), 32767);
+
+        let u16_range = DiAxisRange { min: 0, max: 65535 };
+        assert_eq!(normalize_axis_signed(0, u16_range), -32768);
+        assert_eq!(normalize_axis_signed(32768, u16_range), 0);
+        assert_eq!(normalize_axis_signed(65535, u16_range), 32767);
+
+        let u8_range = DiAxisRange { min: 0, max: 255 };
+        assert_eq!(normalize_axis_signed(0, u8_range), -32768);
+        assert_eq!(normalize_axis_signed(255, u8_range), 32767);
+
+        let sym_range = DiAxisRange {
+            min: -1000,
+            max: 1000,
+        };
+        assert_eq!(normalize_axis_signed(-1000, sym_range), -32768);
+        assert_eq!(normalize_axis_signed(0, sym_range), 0);
+        assert_eq!(normalize_axis_signed(1000, sym_range), 32767);
+
+        assert_eq!(
+            normalize_axis_signed(100, DiAxisRange { min: 10, max: 10 }),
+            0
+        );
+        assert_eq!(
+            normalize_axis_signed(100, DiAxisRange { min: 100, max: 0 }),
+            0
+        );
+    }
+
+    #[test]
+    fn invert_i16_axis_avoids_overflow() {
+        assert_eq!(invert_i16_axis(0), 0);
+        assert_eq!(invert_i16_axis(-32768), 32767);
+        assert_eq!(invert_i16_axis(32767), -32767);
+        assert_eq!(invert_i16_axis(1234), -1234);
+    }
+
+    #[test]
+    fn normalize_axis_trigger_full_half_and_inverted() {
+        let u16_range = DiAxisRange { min: 0, max: 65535 };
+        assert_eq!(normalize_axis_trigger(0, u16_range, None, false), 0);
+        assert_eq!(normalize_axis_trigger(32768, u16_range, None, false), 128);
+        assert_eq!(normalize_axis_trigger(65535, u16_range, None, false), 255);
+        assert_eq!(normalize_axis_trigger(0, u16_range, None, true), 255);
+        assert_eq!(normalize_axis_trigger(65535, u16_range, None, true), 0);
+
+        let s16 = DiAxisRange::DEFAULT;
+        assert_eq!(normalize_axis_trigger(-32768, s16, None, false), 0);
+        assert_eq!(normalize_axis_trigger(32767, s16, None, false), 255);
+
+        assert_eq!(
+            normalize_axis_trigger(0, s16, Some(HalfAxis::Positive), false),
+            0
+        );
+        assert_eq!(
+            normalize_axis_trigger(32767, s16, Some(HalfAxis::Positive), false),
+            255
+        );
+        assert_eq!(
+            normalize_axis_trigger(-32768, s16, Some(HalfAxis::Negative), false),
+            255
+        );
+        assert_eq!(
+            normalize_axis_trigger(16000, s16, Some(HalfAxis::Negative), false),
+            0
+        );
+        assert_eq!(
+            normalize_axis_trigger(-32768, s16, Some(HalfAxis::Positive), true),
+            255
+        );
+    }
+
+    #[test]
+    fn pov_to_dpad_all_directions_boundaries_and_centered() {
+        assert_eq!(pov_to_dpad_buttons(0xFFFF), 0);
+        assert_eq!(pov_to_dpad_buttons(0xFFFF_FFFF), 0);
+        assert_eq!(pov_to_dpad_buttons(0x0001_FFFF), 0);
+        assert_eq!(pov_to_dpad_buttons(36000), 0);
+
+        assert_eq!(pov_to_dpad_buttons(0), BTN_DPAD_UP);
+        assert_eq!(pov_to_dpad_buttons(2249), BTN_DPAD_UP);
+        assert_eq!(pov_to_dpad_buttons(2250), BTN_DPAD_UP | BTN_DPAD_RIGHT);
+        assert_eq!(pov_to_dpad_buttons(4500), BTN_DPAD_UP | BTN_DPAD_RIGHT);
+        assert_eq!(pov_to_dpad_buttons(9000), BTN_DPAD_RIGHT);
+        assert_eq!(pov_to_dpad_buttons(13500), BTN_DPAD_DOWN | BTN_DPAD_RIGHT);
+        assert_eq!(pov_to_dpad_buttons(18000), BTN_DPAD_DOWN);
+        assert_eq!(pov_to_dpad_buttons(22500), BTN_DPAD_DOWN | BTN_DPAD_LEFT);
+        assert_eq!(pov_to_dpad_buttons(27000), BTN_DPAD_LEFT);
+        assert_eq!(pov_to_dpad_buttons(31500), BTN_DPAD_UP | BTN_DPAD_LEFT);
+        assert_eq!(pov_to_dpad_buttons(33749), BTN_DPAD_UP | BTN_DPAD_LEFT);
+        assert_eq!(pov_to_dpad_buttons(33750), BTN_DPAD_UP);
+
+        assert!(pov_matches_sdl_mask(4500, 1)); // Up
+        assert!(pov_matches_sdl_mask(4500, 2)); // Right
+        assert!(!pov_matches_sdl_mask(4500, 4)); // Down
+        assert!(!pov_matches_sdl_mask(4500, 8)); // Left
+    }
+
+    #[test]
+    fn generic_fallback_maps_buttons_pov_and_stick_variants() {
+        let mut raw = DiRawState::default();
+        for idx in [0usize, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12] {
+            raw.buttons[idx] = 0x80;
+        }
+        raw.povs[0] = 18000; // Down
+        raw.axes[AXIS_X] = 12345;
+        raw.axes[AXIS_Y] = -32768; // Up in DirectInput -> +32767 in XInput
+        raw.axes[AXIS_Z] = -5000;
+        raw.axes[AXIS_RZ] = 20000; // Down in DirectInput -> -20000 in XInput
+
+        let mut caps = DiAxisCaps::default();
+        caps.present[AXIS_X] = true;
+        caps.present[AXIS_Y] = true;
+        caps.present[AXIS_Z] = true;
+        caps.present[AXIS_RZ] = true;
+        caps.ranges = [DiAxisRange::DEFAULT; 8];
+
+        let state = map_generic_fallback(&raw, &caps);
+        let expected_btns = BTN_Y
+            | BTN_B
+            | BTN_A
+            | BTN_X
+            | BTN_LB
+            | BTN_RB
+            | BTN_BACK
+            | BTN_START
+            | BTN_LS
+            | BTN_RS
+            | BTN_GUIDE
+            | BTN_DPAD_DOWN;
+        assert_eq!(state.buttons, expected_btns);
+        assert_eq!(state.lt, 255);
+        assert_eq!(state.rt, 255);
+        assert_eq!(state.lx, 12345);
+        assert_eq!(state.ly, 32767);
+        assert_eq!(state.rx, -5000);
+        assert_eq!(state.ry, -20000);
+
+        // When lZ/lRz are absent, fall back to lRx/lRy and leave triggers at 0 (no resting bias).
+        let mut raw_rxry = DiRawState::default();
+        raw_rxry.axes[AXIS_RX] = 10000;
+        raw_rxry.axes[AXIS_RY] = -10000;
+        let mut caps_rxry = DiAxisCaps::default();
+        caps_rxry.present[AXIS_X] = true;
+        caps_rxry.present[AXIS_Y] = true;
+        caps_rxry.present[AXIS_RX] = true;
+        caps_rxry.present[AXIS_RY] = true;
+        caps_rxry.ranges = [DiAxisRange::DEFAULT; 8];
+
+        let state_rxry = map_generic_fallback(&raw_rxry, &caps_rxry);
+        assert_eq!(state_rxry.rx, 10000);
+        assert_eq!(state_rxry.ry, 10000);
+        assert_eq!(state_rxry.lt, 0);
+        assert_eq!(state_rxry.rt, 0);
+    }
+
+    #[test]
+    fn sdl_parser_filters_platform_and_comments() {
+        assert!(ControllerMapping::parse_sdl_line("").is_none());
+        assert!(ControllerMapping::parse_sdl_line("# comment line").is_none());
+        assert!(
+            ControllerMapping::parse_sdl_line(
+                "030000004c050000cc09000000000000,PS4,a:b1,platform:Linux"
+            )
+            .is_none()
+        );
+        assert!(
+            ControllerMapping::parse_sdl_line(
+                "030000004c050000cc09000000000000,PS4,a:b1,platform:Mac OS X"
+            )
+            .is_none()
+        );
+        let parsed = ControllerMapping::parse_sdl_line(
+            "0300a1b24c050000cc09000000000000,PS4 CRC,a:b1,b:b2,lefty:a1~,lefttrigger:+a2,righttrigger:-a2,platform:Windows",
+        )
+        .expect("valid windows SDL line");
+        assert_eq!(parsed.vid_pid, Some((0x054c, 0x09cc)));
+    }
+
+    #[test]
+    fn builtin_ds4_and_dualsense_profiles_match_and_map_correctly() {
+        let db = MappingDb::from_builtin_and_custom(None);
+        for pid in [0x09ccu16, 0x0ce6u16] {
+            let guid = guid_from_vid_pid(0x054c, pid);
+            let mut caps = DiAxisCaps::default();
+            for slot in [AXIS_X, AXIS_Y, AXIS_Z, AXIS_RX, AXIS_RY, AXIS_RZ] {
+                caps.present[slot] = true;
+                caps.ranges[slot] = DiAxisRange::DEFAULT;
+            }
+            let mut raw = DiRawState::default();
+            raw.buttons[0] = 0x80; // X
+            raw.buttons[1] = 0x80; // A
+            raw.buttons[2] = 0x80; // B
+            raw.buttons[3] = 0x80; // Y
+            raw.povs[0] = 9000; // Right
+            raw.axes[AXIS_X] = -12000;
+            raw.axes[AXIS_Y] = -32768; // Up -> +32767
+            raw.axes[AXIS_Z] = 15000; // a2 -> rightx
+            raw.axes[AXIS_RX] = 32767; // a3 -> lefttrigger (full)
+            raw.axes[AXIS_RY] = -32768; // a4 -> righttrigger (released)
+            raw.axes[AXIS_RZ] = 32767; // a5 -> righty (down -> -32767)
+
+            let state = db.map_state(guid, &raw, &caps);
+            assert_eq!(
+                state.buttons,
+                BTN_X | BTN_A | BTN_B | BTN_Y | BTN_DPAD_RIGHT
+            );
+            assert_eq!(state.lx, -12000);
+            assert_eq!(state.ly, 32767);
+            assert_eq!(state.rx, 15000);
+            assert_eq!(state.ry, -32767);
+            assert_eq!(state.lt, 255);
+            assert_eq!(state.rt, 0);
+        }
+    }
+
+    #[test]
+    fn user_override_and_inverted_half_axis_triggers() {
+        let custom = "0300a1b24c050000cc09000000000000,Custom PS4,a:b0,lefty:a1~,lefttrigger:+a2,righttrigger:-a2,platform:Windows";
+        let db = MappingDb::from_builtin_and_custom(Some(custom));
+        let guid = guid_from_vid_pid(0x054c, 0x09cc);
+
+        let mut caps = DiAxisCaps::default();
+        for slot in [AXIS_X, AXIS_Y, AXIS_Z] {
+            caps.present[slot] = true;
+            caps.ranges[slot] = DiAxisRange::DEFAULT;
+        }
+        let mut raw = DiRawState::default();
+        raw.buttons[0] = 0x80;
+        raw.axes[AXIS_Y] = 12345; // '~' cancels default Y inversion
+        raw.axes[AXIS_Z] = 32767;
+
+        let state = db.map_state(guid, &raw, &caps);
+        assert_eq!(state.buttons, BTN_A);
+        assert_eq!(state.ly, 12345);
+        assert_eq!(state.lt, 255);
+        assert_eq!(state.rt, 0);
+
+        raw.axes[AXIS_Z] = -32768;
+        let state2 = db.map_state(guid, &raw, &caps);
+        assert_eq!(state2.lt, 0);
+        assert_eq!(state2.rt, 255);
+    }
+
+    #[test]
+    fn is_xinput_device_path_and_guid_deduplication() {
+        let x360 = r"\\?\HID#VID_045E&PID_028E&IG_00#7&123456&0&0000#{4d1e55b2-f16f-11cf-88cb-001111000030}";
+        let xone = r"\\?\hid#vid_045e&pid_02ea&ig_01#8&abcdef&0&0000#{4d1e55b2-f16f-11cf-88cb-001111000030}";
+        let ds4 = r"\\?\HID#VID_054C&PID_09CC#6&11223344&0&0000#{4d1e55b2-f16f-11cf-88cb-001111000030}";
+        let generic = r"\\?\HID#VID_0079&PID_0006#6&deadbeef&0&0000#{4d1e55b2-f16f-11cf-88cb-001111000030}";
+
+        assert!(is_xinput_device_path(x360));
+        assert!(is_xinput_device_path(xone));
+        assert!(!is_xinput_device_path(ds4));
+        assert!(!is_xinput_device_path(generic));
+
+        assert_eq!(extract_xinput_vid_pid(x360), Some((0x045e, 0x028e)));
+        assert_eq!(extract_xinput_vid_pid(xone), Some((0x045e, 0x02ea)));
+        assert_eq!(extract_xinput_vid_pid(ds4), None);
+        assert_eq!(extract_xinput_vid_pid(generic), None);
+
+        let mut set = HashSet::new();
+        set.insert((0x045e, 0x028e));
+        assert!(is_xinput_guid(guid_from_vid_pid(0x045e, 0x028e), &set));
+        assert!(!is_xinput_guid(guid_from_vid_pid(0x054c, 0x09cc), &set));
+        assert!(!is_xinput_guid(guid_from_vid_pid(0x0079, 0x0006), &set));
+    }
+}

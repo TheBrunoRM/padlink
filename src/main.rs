@@ -1,4 +1,6 @@
 mod client;
+#[cfg(any(target_os = "windows", test))]
+mod dinput;
 mod log;
 mod protocol;
 mod server;
