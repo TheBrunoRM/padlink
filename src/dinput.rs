@@ -363,11 +363,11 @@ fn parse_input_source(raw: &str) -> Option<InputSource> {
     None
 }
 
-/// Extracts `(vid, pid)` from a 32-char lowercase SDL2 USB controller GUID
-/// (`0300xxxx<vid_le>0000<pid_le>0000...`, supporting both classic `03000000` and
-/// SDL 2.26+ CRC-prefixed `0300xxxx` entries).
-fn parse_sdl_usb_vid_pid(guid_hex: &str) -> Option<(u16, u16)> {
-    if guid_hex.len() != 32 || !guid_hex.starts_with("0300") {
+/// Extracts `(vid, pid)` from a 32-char lowercase SDL2 USB or Bluetooth controller GUID
+/// (`0300xxxx<vid_le>0000<pid_le>0000...` or `0500xxxx<vid_le>0000<pid_le>0000...`,
+/// supporting both classic and SDL 2.26+ CRC-prefixed entries).
+fn parse_sdl_vid_pid(guid_hex: &str) -> Option<(u16, u16)> {
+    if guid_hex.len() != 32 || !(guid_hex.starts_with("0300") || guid_hex.starts_with("0500")) {
         return None;
     }
     if &guid_hex[12..16] != "0000" || &guid_hex[20..24] != "0000" {
@@ -409,7 +409,7 @@ impl ControllerMapping {
         }
 
         let mut mapping = Self {
-            vid_pid: parse_sdl_usb_vid_pid(&guid),
+            vid_pid: parse_sdl_vid_pid(&guid),
             guid,
             name,
             buttons: Vec::new(),
@@ -836,12 +836,13 @@ impl MappingDb {
     ) -> Option<&'a ControllerMapping> {
         if let Some(exact) = list
             .iter()
+            .rev()
             .find(|m| m.guid == raw_hex || m.guid == sdl_hex)
         {
             return Some(exact);
         }
         if vid_pid != (0, 0) {
-            return list.iter().find(|m| m.vid_pid == Some(vid_pid));
+            return list.iter().rev().find(|m| m.vid_pid == Some(vid_pid));
         }
         None
     }
@@ -1851,5 +1852,22 @@ mod tests {
         let empty_state = empty_mapping.apply(&DiRawState::default(), &empty_caps);
         assert_eq!(empty_state.lt, 0);
         assert_eq!(empty_state.lx, 0);
+    }
+
+    #[test]
+    fn bluetooth_sdl_guid_and_last_override_precedence() {
+        let bt_line = "050000004c050000cc09000000000000,BT DS4 First,a:b0,platform:Windows";
+        let parsed = ControllerMapping::parse_sdl_line(bt_line).expect("valid BT SDL line");
+        assert_eq!(parsed.vid_pid, Some((0x054c, 0x09cc)));
+
+        let overrides = format!(
+            "{bt_line}\n050000004c050000cc09000000000000,BT DS4 Second,a:b2,platform:Windows"
+        );
+        let db = MappingDb::from_builtin_and_custom(Some(&overrides));
+        let guid = guid_from_vid_pid(0x054c, 0x09cc);
+        let mut raw = DiRawState::default();
+        raw.buttons[2] = 0x80;
+        let state = db.map_state(guid, &raw, &DiAxisCaps::default());
+        assert_eq!(state.buttons, BTN_A);
     }
 }
