@@ -5,6 +5,8 @@ mod log;
 mod protocol;
 mod server;
 mod virtual_pad;
+#[cfg(any(target_os = "windows", test))]
+mod xinput;
 
 use clap::Parser;
 use crossterm::event::{self, Event as KeyEventWrapper, KeyCode, KeyEventKind, KeyModifiers};
