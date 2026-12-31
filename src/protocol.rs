@@ -82,7 +82,7 @@ pub enum DecodeError {
 #[inline]
 pub fn is_newer_seq(incoming: u16, last: u16) -> bool {
     let diff = incoming.wrapping_sub(last);
-    diff != 0 && diff < (u16::MAX / 2)
+    diff != 0 && diff < (1u16 << 15)
 }
 
 fn truncate_utf8(s: &str, max_bytes: usize) -> &[u8] {
@@ -364,6 +364,8 @@ mod tests {
         assert!(is_newer_seq(0, u16::MAX));
         assert!(is_newer_seq(5, u16::MAX - 2));
         assert!(!is_newer_seq(u16::MAX, 0));
+        assert!(is_newer_seq(32767, 0));
+        assert!(!is_newer_seq(32768, 0));
     }
 
     #[test]
