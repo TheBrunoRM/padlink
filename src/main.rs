@@ -259,6 +259,44 @@ fn prompt_manual_ip(port: u16) -> io::Result<Option<SocketAddr>> {
     }
 }
 
+/// A user decision made at the server-discovery prompt.
+enum DiscoveryChoice {
+    /// Zero-based index into the discovered server list.
+    Server(usize),
+    Retry,
+    Manual,
+    Quit,
+}
+
+/// Blocks until the user presses a recognised discovery key.
+/// Digits `1..=server_count` select a server; `R`/`M`/`Q`/`Esc`/`Ctrl+C` map to the rest.
+fn read_discovery_choice(server_count: usize) -> io::Result<DiscoveryChoice> {
+    let _guard = RawModeGuard::enter()?;
+    loop {
+        let Some((code, mods)) = read_single_key()? else {
+            continue;
+        };
+        if is_ctrl_c(code, mods) {
+            return Ok(DiscoveryChoice::Quit);
+        }
+        match code {
+            KeyCode::Char('r' | 'R') => return Ok(DiscoveryChoice::Retry),
+            KeyCode::Char('m' | 'M') => return Ok(DiscoveryChoice::Manual),
+            KeyCode::Char('q' | 'Q') | KeyCode::Esc => return Ok(DiscoveryChoice::Quit),
+            KeyCode::Char(c) => {
+                let selected = c
+                    .to_digit(10)
+                    .map(|n| n as usize)
+                    .filter(|n| (1..=server_count).contains(n));
+                if let Some(num) = selected {
+                    return Ok(DiscoveryChoice::Server(num - 1));
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 fn resolve_server(host: Option<String>, port: u16) -> io::Result<Option<SocketAddr>> {
     if let Some(h) = host {
         return parse_host_addr(&h, port).map(Some);
@@ -268,94 +306,34 @@ fn resolve_server(host: Option<String>, port: u16) -> io::Result<Option<SocketAd
         log_info(&format!("[DISCOVER] Scanning LAN on UDP port {port}..."));
         let servers = client::discover_servers(port)?;
 
-        match servers.len() {
-            0 => {
-                log_info("[DISCOVER] No servers found. [R] Retry  |  [M] Manual IP  |  [Q] Quit");
-                let choice = {
-                    let _guard = RawModeGuard::enter()?;
-                    loop {
-                        if let Some((code, mods)) = read_single_key()? {
-                            if is_ctrl_c(code, mods) {
-                                break 'q';
-                            }
-                            match code {
-                                KeyCode::Char('r') | KeyCode::Char('R') => break 'r',
-                                KeyCode::Char('m') | KeyCode::Char('M') => break 'm',
-                                KeyCode::Char('q') | KeyCode::Char('Q') | KeyCode::Esc => break 'q',
-                                _ => {}
-                            }
-                        }
-                    }
-                };
-                match choice {
-                    'r' => continue,
-                    'm' => {
-                        if let Some(addr) = prompt_manual_ip(port)? {
-                            return Ok(Some(addr));
-                        }
-                    }
-                    _ => return Ok(None),
-                }
-            }
-            1 => {
-                let s = &servers[0];
-                log_info(&format!(
-                    "[DISCOVER] Found server \"{}\" ({}) — connecting automatically.",
-                    s.hostname, s.addr
-                ));
-                return Ok(Some(s.addr));
-            }
-            _ => {
-                enum MultiChoice {
-                    Index(usize),
-                    Retry,
-                    Manual,
-                    Quit,
-                }
+        if let [only] = servers.as_slice() {
+            log_info(&format!(
+                "[DISCOVER] Found server \"{}\" ({}) — connecting automatically.",
+                only.hostname, only.addr
+            ));
+            return Ok(Some(only.addr));
+        }
 
-                log_info(
-                    "[DISCOVER] Multiple servers found. Press a number to connect | [R] Retry | [M] Manual IP | [Q] Quit",
-                );
-                for (idx, s) in servers.iter().enumerate() {
-                    log_info(&format!("  [{}] {} ({})", idx + 1, s.hostname, s.addr));
-                }
-                let choice = {
-                    let _guard = RawModeGuard::enter()?;
-                    loop {
-                        if let Some((code, mods)) = read_single_key()? {
-                            if is_ctrl_c(code, mods) {
-                                break MultiChoice::Quit;
-                            }
-                            match code {
-                                KeyCode::Char('r') | KeyCode::Char('R') => break MultiChoice::Retry,
-                                KeyCode::Char('m') | KeyCode::Char('M') => {
-                                    break MultiChoice::Manual;
-                                }
-                                KeyCode::Char('q') | KeyCode::Char('Q') | KeyCode::Esc => {
-                                    break MultiChoice::Quit;
-                                }
-                                KeyCode::Char(c) if c.is_ascii_digit() => {
-                                    let num = c.to_digit(10).unwrap() as usize;
-                                    if (1..=servers.len()).contains(&num) {
-                                        break MultiChoice::Index(num - 1);
-                                    }
-                                }
-                                _ => {}
-                            }
-                        }
-                    }
-                };
-                match choice {
-                    MultiChoice::Index(idx) => return Ok(Some(servers[idx].addr)),
-                    MultiChoice::Retry => continue,
-                    MultiChoice::Manual => {
-                        if let Some(addr) = prompt_manual_ip(port)? {
-                            return Ok(Some(addr));
-                        }
-                    }
-                    MultiChoice::Quit => return Ok(None),
+        if servers.is_empty() {
+            log_info("[DISCOVER] No servers found. [R] Retry  |  [M] Manual IP  |  [Q] Quit");
+        } else {
+            log_info(
+                "[DISCOVER] Multiple servers found. Press a number to connect | [R] Retry | [M] Manual IP | [Q] Quit",
+            );
+            for (idx, s) in servers.iter().enumerate() {
+                log_info(&format!("  [{}] {} ({})", idx + 1, s.hostname, s.addr));
+            }
+        }
+
+        match read_discovery_choice(servers.len())? {
+            DiscoveryChoice::Server(idx) => return Ok(Some(servers[idx].addr)),
+            DiscoveryChoice::Retry => {}
+            DiscoveryChoice::Manual => {
+                if let Some(addr) = prompt_manual_ip(port)? {
+                    return Ok(Some(addr));
                 }
             }
+            DiscoveryChoice::Quit => return Ok(None),
         }
     }
 }

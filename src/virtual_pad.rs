@@ -375,53 +375,16 @@ mod backend {
             let mut latest: Option<RumbleState> = None;
 
             for _ in 0..8 {
-                let pending: Vec<_> = match self.device.fetch_events() {
-                    Ok(iter) => iter.collect(),
-                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
-                    Err(_) => break,
+                // WouldBlock (no more events) and real errors both end this poll cycle.
+                let Ok(events) = self.device.fetch_events() else {
+                    break;
                 };
+                let pending: Vec<_> = events.collect();
                 if pending.is_empty() {
                     break;
                 }
-
                 for ev in pending {
-                    let update = match ev.kind() {
-                        InputEventKind::UInput(code) if code == UInputEventType::UI_FF_UPLOAD.0 => {
-                            if let Ok(upload) = self.device.process_ff_upload(ev) {
-                                let eff = upload.effect();
-                                if let FFEffectKind::Rumble {
-                                    strong_magnitude,
-                                    weak_magnitude,
-                                } = eff.kind
-                                {
-                                    self.ff.on_upload(
-                                        upload.effect_id(),
-                                        strong_magnitude,
-                                        weak_magnitude,
-                                        eff.replay.length,
-                                        eff.replay.delay,
-                                        now,
-                                    )
-                                } else {
-                                    None
-                                }
-                            } else {
-                                None
-                            }
-                        }
-                        InputEventKind::UInput(code) if code == UInputEventType::UI_FF_ERASE.0 => {
-                            if let Ok(erase) = self.device.process_ff_erase(ev) {
-                                self.ff.on_erase(erase.effect_id() as i16, now)
-                            } else {
-                                None
-                            }
-                        }
-                        _ if ev.event_type() == EventType::FORCEFEEDBACK => {
-                            self.ff.on_ff_event(ev.code(), ev.value(), now)
-                        }
-                        _ => None,
-                    };
-                    if let Some(rumble) = update {
+                    if let Some(rumble) = self.handle_ff_event(ev, now) {
                         latest = Some(rumble);
                     }
                 }
@@ -432,6 +395,40 @@ mod backend {
             }
 
             latest
+        }
+
+        /// Applies a single kernel force-feedback event (upload, erase, or play/gain),
+        /// returning the new rumble state if it changed.
+        fn handle_ff_event(&mut self, ev: evdev::uinput::UInputEvent, now: Instant) -> Option<RumbleState> {
+            match ev.kind() {
+                InputEventKind::UInput(code) if code == UInputEventType::UI_FF_UPLOAD.0 => {
+                    let upload = self.device.process_ff_upload(ev).ok()?;
+                    let eff = upload.effect();
+                    let FFEffectKind::Rumble {
+                        strong_magnitude,
+                        weak_magnitude,
+                    } = eff.kind
+                    else {
+                        return None;
+                    };
+                    self.ff.on_upload(
+                        upload.effect_id(),
+                        strong_magnitude,
+                        weak_magnitude,
+                        eff.replay.length,
+                        eff.replay.delay,
+                        now,
+                    )
+                }
+                InputEventKind::UInput(code) if code == UInputEventType::UI_FF_ERASE.0 => {
+                    let erase = self.device.process_ff_erase(ev).ok()?;
+                    self.ff.on_erase(erase.effect_id() as i16, now)
+                }
+                _ if ev.event_type() == EventType::FORCEFEEDBACK => {
+                    self.ff.on_ff_event(ev.code(), ev.value(), now)
+                }
+                _ => None,
+            }
         }
     }
 }

@@ -896,6 +896,71 @@ fn run_client_windows(
     }
 }
 
+/// Reports rumble support as a short, log-friendly label.
+#[cfg(not(target_os = "windows"))]
+fn rumble_detail(gamepad: &Gamepad<'_>) -> &'static str {
+    if gamepad.is_ff_supported() {
+        "rumble: yes"
+    } else {
+        "rumble: no"
+    }
+}
+
+/// Registers a gilrs gamepad with the session (no-op if it is already tracked).
+#[cfg(not(target_os = "windows"))]
+fn register_gilrs_pad(gilrs: &Gilrs, session: &mut ClientSession<'_>, id: GamepadId, verb: &str) {
+    let key = LocalPadKey::Gilrs(id);
+    if session.tracked.contains_key(&key) {
+        return;
+    }
+    let gamepad = gilrs.gamepad(id);
+    let state = read_gamepad_state(&gamepad);
+    session.register_pad(
+        key,
+        PadMeta {
+            name: gamepad.name().to_string(),
+            backend_tag: XINPUT_TAG,
+            detail: rumble_detail(&gamepad),
+            verb,
+        },
+        state,
+    );
+}
+
+/// Dispatches one gilrs event. Discrete button/D-pad transitions are sent immediately so
+/// fast motion inputs are never coalesced; analog changes are batched via `dirty_ids`.
+#[cfg(not(target_os = "windows"))]
+fn handle_gilrs_event(
+    gilrs: &Gilrs,
+    session: &mut ClientSession<'_>,
+    dirty_ids: &mut HashSet<GamepadId>,
+    id: GamepadId,
+    event: EventType,
+) {
+    match event {
+        EventType::Connected => register_gilrs_pad(gilrs, session, id, "connected"),
+        EventType::Disconnected => session.disconnect_pad(LocalPadKey::Gilrs(id)),
+        _ if !is_discrete_event(&event) => {
+            dirty_ids.insert(id);
+        }
+        _ => {
+            dirty_ids.remove(&id);
+            let Some(pad) = session.tracked.get_mut(&LocalPadKey::Gilrs(id)) else {
+                return;
+            };
+            let new_state = read_gamepad_state(&gilrs.gamepad(id));
+            send_pad_state(
+                session.socket,
+                pad,
+                &mut session.last_seq_by_net_id,
+                session.verbose,
+                new_state,
+                Instant::now(),
+            );
+        }
+    }
+}
+
 #[cfg(not(target_os = "windows"))]
 fn run_client_gilrs(
     server_addr: SocketAddr,
@@ -915,23 +980,9 @@ fn run_client_gilrs(
     let mut heartbeat = HeartbeatState::new();
     let mut rx_buf = [0u8; 64];
 
-    for (gid, gamepad) in gilrs.gamepads() {
-        let state = read_gamepad_state(&gamepad);
-        let detail = if gamepad.is_ff_supported() {
-            "rumble: yes"
-        } else {
-            "rumble: no"
-        };
-        session.register_pad(
-            LocalPadKey::Gilrs(gid),
-            PadMeta {
-                name: gamepad.name().to_string(),
-                backend_tag: XINPUT_TAG,
-                detail,
-                verb: "detected",
-            },
-            state,
-        );
+    let initial_ids: Vec<GamepadId> = gilrs.gamepads().map(|(gid, _)| gid).collect();
+    for gid in initial_ids {
+        register_gilrs_pad(&gilrs, &mut session, gid, "detected");
     }
 
     if session.tracked.is_empty() {
@@ -956,53 +1007,7 @@ fn run_client_gilrs(
         let mut next_ev = next_event_filtered(&mut gilrs, wait_timeout);
         let mut events_this_tick = 0usize;
         while let Some(Event { id, event, .. }) = next_ev {
-            match event {
-                EventType::Connected => {
-                    let key = LocalPadKey::Gilrs(id);
-                    if !session.tracked.contains_key(&key) {
-                        let gamepad = gilrs.gamepad(id);
-                        let state = read_gamepad_state(&gamepad);
-                        let detail = if gamepad.is_ff_supported() {
-                            "rumble: yes"
-                        } else {
-                            "rumble: no"
-                        };
-                        let name = gamepad.name().to_string();
-                        session.register_pad(
-                            key,
-                            PadMeta {
-                                name,
-                                backend_tag: XINPUT_TAG,
-                                detail,
-                                verb: "connected",
-                            },
-                            state,
-                        );
-                    }
-                }
-                EventType::Disconnected => {
-                    session.disconnect_pad(LocalPadKey::Gilrs(id));
-                }
-                ev_type => {
-                    let key = LocalPadKey::Gilrs(id);
-                    if is_discrete_event(&ev_type) {
-                        if let Some(pad) = session.tracked.get_mut(&key) {
-                            let new_state = read_gamepad_state(&gilrs.gamepad(id));
-                            send_pad_state(
-                                session.socket,
-                                pad,
-                                &mut session.last_seq_by_net_id,
-                                session.verbose,
-                                new_state,
-                                Instant::now(),
-                            );
-                        }
-                        dirty_ids.remove(&id);
-                    } else {
-                        dirty_ids.insert(id);
-                    }
-                }
-            }
+            handle_gilrs_event(&gilrs, &mut session, &mut dirty_ids, id, event);
             events_this_tick += 1;
             if events_this_tick >= MAX_EVENTS_PER_TICK {
                 break;
