@@ -395,23 +395,25 @@ fn handle_listener_key(
     }
 }
 
+fn key_listener_loop(running: &AtomicBool, verbose: &AtomicBool) {
+    while running.load(Ordering::Relaxed) {
+        let Ok(key) = read_single_key() else {
+            break;
+        };
+        let Some((code, mods)) = key else {
+            continue;
+        };
+        if !handle_listener_key(code, mods, running, verbose) {
+            break;
+        }
+    }
+}
+
 fn spawn_key_listener(
     running: Arc<AtomicBool>,
     verbose: Arc<AtomicBool>,
 ) -> thread::JoinHandle<()> {
-    thread::spawn(move || {
-        while running.load(Ordering::Relaxed) {
-            let Ok(key) = read_single_key() else {
-                break;
-            };
-            let Some((code, mods)) = key else {
-                continue;
-            };
-            if !handle_listener_key(code, mods, &running, &verbose) {
-                break;
-            }
-        }
-    })
+    thread::spawn(move || key_listener_loop(&running, &verbose))
 }
 
 /// Install Ctrl+C, SIGTERM, and Windows console [X] close handlers right before streaming
