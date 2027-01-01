@@ -200,22 +200,21 @@ fn parse_host_addr(host: &str, default_port: u16) -> io::Result<SocketAddr> {
             format!("IPv6 address \"{trimmed}\" is not supported yet; please use an IPv4 address."),
         ));
     }
-    let resolved: Vec<SocketAddr> = if trimmed.contains(':') {
-        trimmed.to_socket_addrs()?.collect()
+    let resolved = if trimmed.contains(':') {
+        trimmed.to_socket_addrs()?.find(SocketAddr::is_ipv4)
     } else {
-        (trimmed, default_port).to_socket_addrs()?.collect()
+        (trimmed, default_port)
+            .to_socket_addrs()?
+            .find(SocketAddr::is_ipv4)
     };
-    let addr = resolved
-        .into_iter()
-        .find(SocketAddr::is_ipv4)
-        .ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!(
-                    "Could not resolve \"{trimmed}\" to an IPv4 address (IPv6 is not supported yet)."
-                ),
-            )
-        })?;
+    let addr = resolved.ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "Could not resolve \"{trimmed}\" to an IPv4 address (IPv6 is not supported yet)."
+            ),
+        )
+    })?;
     reject_port_zero(addr)
 }
 
@@ -288,7 +287,7 @@ fn choice_for_key(code: KeyCode, server_count: usize) -> Option<DiscoveryChoice>
             .to_digit(10)
             .map(|n| n as usize)
             .filter(|n| (1..=server_count).contains(n))
-            .map(|n| DiscoveryChoice::Server(n - 1)),
+            .map(|n| DiscoveryChoice::Server(n.saturating_sub(1))),
         _ => None,
     }
 }
@@ -312,7 +311,12 @@ fn log_discovery_prompt(servers: &[client::DiscoveredServer]) {
         "[DISCOVER] Multiple servers found. Press a number to connect | [R] Retry | [M] Manual IP | [Q] Quit",
     );
     for (idx, s) in servers.iter().enumerate() {
-        log_info(&format!("  [{}] {} ({})", idx + 1, s.hostname, s.addr));
+        log_info(&format!(
+            "  [{}] {} ({})",
+            idx.saturating_add(1),
+            s.hostname,
+            s.addr
+        ));
     }
 }
 
@@ -329,7 +333,9 @@ fn apply_discovery_choice(
     port: u16,
 ) -> io::Result<DiscoveryStep> {
     Ok(match choice {
-        DiscoveryChoice::Server(idx) => DiscoveryStep::Done(Some(servers[idx].addr)),
+        DiscoveryChoice::Server(idx) => servers
+            .get(idx)
+            .map_or(DiscoveryStep::Retry, |s| DiscoveryStep::Done(Some(s.addr))),
         DiscoveryChoice::Retry => DiscoveryStep::Retry,
         DiscoveryChoice::Manual => prompt_manual_ip(port)?
             .map_or(DiscoveryStep::Retry, |addr| DiscoveryStep::Done(Some(addr))),

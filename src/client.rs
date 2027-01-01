@@ -90,7 +90,7 @@ impl<'a> ClientSession<'a> {
     fn new(socket: &'a UdpSocket, verbose: &'a AtomicBool) -> Self {
         Self {
             socket,
-            tracked: HashMap::new(),
+            tracked: HashMap::with_capacity(8),
             last_seq_by_net_id: [0u16; 256],
             first_stream_at: None,
             verbose,
@@ -104,8 +104,13 @@ impl<'a> ClientSession<'a> {
         let Some(net_id) = next_free_net_id(self.tracked.values().map(|p| p.net_id)) else {
             return;
         };
-        let seq = self.last_seq_by_net_id[usize::from(net_id)].wrapping_add(1);
-        self.last_seq_by_net_id[usize::from(net_id)] = seq;
+        let seq = match self.last_seq_by_net_id.get_mut(usize::from(net_id)) {
+            Some(slot) => {
+                *slot = slot.wrapping_add(1);
+                *slot
+            }
+            None => 1,
+        };
         let pkt = Packet::encode_state(net_id, seq, state);
         let _ = self.socket.send(&pkt);
         self.first_stream_at.get_or_insert_with(Instant::now);
@@ -187,7 +192,9 @@ fn send_pad_state(
     }
 
     pad.seq = pad.seq.wrapping_add(1);
-    last_seq_by_net_id[usize::from(pad.net_id)] = pad.seq;
+    if let Some(slot) = last_seq_by_net_id.get_mut(usize::from(pad.net_id)) {
+        *slot = pad.seq;
+    }
     let pkt = Packet::encode_state(pad.net_id, pad.seq, new_state);
     let _ = socket.send(&pkt);
     // Redundant instant send on button edges so a dropped UDP packet never leaves a button stuck
@@ -199,20 +206,18 @@ fn send_pad_state(
     pad.last_sent = now;
 
     if state_changed {
-        log_verbose(
+        log_verbose!(
             verbose,
-            &format!(
-                "[TX] pad#{} seq={} btn=0x{:04X} lt={} rt={} L=({},{}) R=({},{})",
-                pad.net_id,
-                pad.seq,
-                new_state.buttons,
-                new_state.lt,
-                new_state.rt,
-                new_state.lx,
-                new_state.ly,
-                new_state.rx,
-                new_state.ry
-            ),
+            "[TX] pad#{} seq={} btn=0x{:04X} lt={} rt={} L=({},{}) R=({},{})",
+            pad.net_id,
+            pad.seq,
+            new_state.buttons,
+            new_state.lt,
+            new_state.rt,
+            new_state.lx,
+            new_state.ly,
+            new_state.rx,
+            new_state.ry
         );
     }
 }
@@ -244,10 +249,10 @@ fn iface_broadcast_addr(iface: &if_addrs::Interface) -> Option<Ipv4Addr> {
 }
 
 fn broadcast_targets(port: u16) -> Vec<SocketAddr> {
-    let mut targets = HashSet::new();
+    let ifaces = if_addrs::get_if_addrs().unwrap_or_default();
+    let mut targets = HashSet::with_capacity(ifaces.len().saturating_add(1));
     targets.insert(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::BROADCAST, port)));
 
-    let ifaces = if_addrs::get_if_addrs().unwrap_or_default();
     targets.extend(
         ifaces
             .iter()
@@ -314,13 +319,10 @@ pub fn discover_servers(port: u16) -> io::Result<Vec<DiscoveredServer>> {
         let Ok((len, src)) = socket.recv_from(&mut buf) else {
             continue;
         };
-        process_discovery_reply(
-            &buf[..len],
-            src,
-            &mut seen,
-            &mut mismatch_warned,
-            &mut found,
-        );
+        let Some(datagram) = buf.get(..len) else {
+            continue;
+        };
+        process_discovery_reply(datagram, src, &mut seen, &mut mismatch_warned, &mut found);
     }
 
     found.sort_by(|a, b| {
@@ -332,8 +334,13 @@ pub fn discover_servers(port: u16) -> io::Result<Vec<DiscoveredServer>> {
 }
 
 fn next_free_net_id(used_ids: impl IntoIterator<Item = u8>) -> Option<u8> {
-    let used: HashSet<u8> = used_ids.into_iter().collect();
-    (0..=u8::MAX).find(|id| !used.contains(id))
+    let mut used = [false; 256];
+    for id in used_ids {
+        if let Some(slot) = used.get_mut(usize::from(id)) {
+            *slot = true;
+        }
+    }
+    used.iter().position(|&in_use| !in_use).map(|id| id as u8)
 }
 
 /// Decides whether to send a state packet now and whether an analog-only change
@@ -700,12 +707,11 @@ fn handle_rumble_packet(
     if !changed {
         return;
     }
-    log_verbose(
+    log_verbose!(
         session.verbose,
-        &format!(
-            "[RUMBLE RX] pad#{controller_id} large={} small={}",
-            rumble.large, rumble.small
-        ),
+        "[RUMBLE RX] pad#{controller_id} large={} small={}",
+        rumble.large,
+        rumble.small
     );
 }
 
@@ -722,7 +728,10 @@ fn drain_server_packets(
         let Ok(len) = session.socket.recv(rx_buf) else {
             break;
         };
-        match Packet::decode_checked(&rx_buf[..len]) {
+        let Some(pkt) = rx_buf.get(..len) else {
+            continue;
+        };
+        match Packet::decode_checked(pkt) {
             Ok(Packet::Ack) => heartbeat.mark_connected(server_addr, Instant::now()),
             Ok(Packet::Rumble {
                 controller_id,
@@ -786,7 +795,7 @@ fn send_or_register_xinput_pad(
         session.register_pad(
             key,
             PadMeta {
-                name: format!("Xbox Controller #{}", slot + 1),
+                name: format!("Xbox Controller #{}", slot.saturating_add(1)),
                 backend_tag: XINPUT_TAG,
                 detail: "rumble: yes",
                 verb,
@@ -868,9 +877,10 @@ fn clear_expired_rumble(session: &mut ClientSession<'_>, expired: impl IntoItera
 fn poll_dinput_devices(
     di: &mut crate::dinput::DirectInputManager,
     session: &mut ClientSession<'_>,
+    disconnected: &mut Vec<LocalPadKey>,
     now: Instant,
 ) {
-    let mut disconnected: Vec<LocalPadKey> = Vec::new();
+    disconnected.clear();
     for (&key, pad) in session.tracked.iter_mut() {
         let LocalPadKey::DirectInput(guid) = key else {
             continue;
@@ -888,7 +898,7 @@ fn poll_dinput_devices(
             crate::dinput::PollOutcome::TransientSkip => pad.pending_analog = false,
         }
     }
-    for key in disconnected {
+    for key in disconnected.drain(..) {
         session.disconnect_pad(key);
     }
 }
@@ -914,6 +924,7 @@ fn run_client_windows(
     let mut session = ClientSession::new(socket, verbose);
     let mut heartbeat = HeartbeatState::new();
     let mut rx_buf = [0u8; 64];
+    let mut disconnected_buf: Vec<LocalPadKey> = Vec::with_capacity(4);
 
     poll_xinput_devices(&mut xinput, &mut session, Instant::now(), "detected", true);
 
@@ -976,7 +987,7 @@ fn run_client_windows(
         poll_xinput_devices(&mut xinput, &mut session, now, "connected", false);
 
         if let Some(ref mut di) = dinput {
-            poll_dinput_devices(di, &mut session, now);
+            poll_dinput_devices(di, &mut session, &mut disconnected_buf, now);
         }
 
         heartbeat.reset_if_idle(&mut session);
@@ -1068,7 +1079,7 @@ fn drain_gilrs_events(
     let mut events_this_tick = 0usize;
     while let Some(Event { id, event, .. }) = next_ev {
         handle_gilrs_event(gilrs, session, dirty_ids, id, event);
-        events_this_tick += 1;
+        events_this_tick = events_this_tick.saturating_add(1);
         if events_this_tick >= MAX_EVENTS_PER_TICK {
             break;
         }
@@ -1131,8 +1142,11 @@ fn run_client_gilrs(
         log_waiting_hint();
     }
 
+    let mut dirty_ids: HashSet<GamepadId> = HashSet::with_capacity(8);
+    let mut silently_gone: Vec<LocalPadKey> = Vec::with_capacity(4);
+
     while running.load(Ordering::Relaxed) {
-        let mut dirty_ids: HashSet<GamepadId> = HashSet::new();
+        dirty_ids.clear();
 
         // Block briefly waiting for the first input event (wakes instantly on event arrival via
         // epoll), then drain a bounded batch so defective hardware or noisy accelerometers can
@@ -1167,16 +1181,12 @@ fn run_client_gilrs(
             now,
         );
 
-        let silently_gone: Vec<LocalPadKey> = session
-            .tracked
-            .keys()
-            .copied()
-            .filter(|key| {
-                let LocalPadKey::Gilrs(gid) = *key;
-                !gilrs.gamepad(gid).is_connected()
-            })
-            .collect();
-        for key in silently_gone {
+        silently_gone.clear();
+        silently_gone.extend(session.tracked.keys().copied().filter(|key| {
+            let LocalPadKey::Gilrs(gid) = *key;
+            !gilrs.gamepad(gid).is_connected()
+        }));
+        for key in silently_gone.drain(..) {
             session.disconnect_pad(key);
         }
 

@@ -80,8 +80,8 @@ mod ff_state {
     impl Default for LinuxFfState {
         fn default() -> Self {
             Self {
-                effects: HashMap::new(),
-                active: HashMap::new(),
+                effects: HashMap::with_capacity(16),
+                active: HashMap::with_capacity(16),
                 gain: u16::MAX,
                 last_rumble: RumbleState::default(),
             }

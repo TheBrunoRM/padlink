@@ -90,10 +90,10 @@ fn truncate_utf8(s: &str, max_bytes: usize) -> &[u8] {
         return s.as_bytes();
     }
     let mut end = max_bytes;
-    while !s.is_char_boundary(end) {
+    while end > 0 && !s.is_char_boundary(end) {
         end -= 1;
     }
-    &s.as_bytes()[..end]
+    s.as_bytes().get(..end).unwrap_or_default()
 }
 
 impl Packet {
@@ -188,63 +188,72 @@ impl Packet {
     }
 
     fn decode_offer(buf: &[u8]) -> Result<Self, DecodeError> {
-        if buf.len() < 7 {
+        let Some(&ver) = buf.get(5) else {
             return Err(DecodeError::Invalid);
-        }
-        Self::check_version(buf[5])?;
-        let len = buf[6] as usize;
-        if buf.len() < 7 + len {
+        };
+        let Some(&raw_len) = buf.get(6) else {
             return Err(DecodeError::Invalid);
-        }
-        let hostname = String::from_utf8_lossy(&buf[7..7 + len]).into_owned();
+        };
+        Self::check_version(ver)?;
+        let end = 7usize
+            .checked_add(usize::from(raw_len))
+            .ok_or(DecodeError::Invalid)?;
+        let name_bytes = buf.get(7..end).ok_or(DecodeError::Invalid)?;
+        let hostname = String::from_utf8_lossy(name_bytes).into_owned();
         Ok(Self::Offer { hostname })
     }
 
     fn decode_state(buf: &[u8]) -> Result<Self, DecodeError> {
-        if buf.len() < STATE_PACKET_LEN {
+        let slice = buf.get(..STATE_PACKET_LEN).ok_or(DecodeError::Invalid)?;
+        let Ok(pkt) = <&[u8; STATE_PACKET_LEN]>::try_from(slice) else {
             return Err(DecodeError::Invalid);
-        }
+        };
         Ok(Self::State {
-            controller_id: buf[5],
-            seq: u16::from_le_bytes([buf[6], buf[7]]),
+            controller_id: pkt[5],
+            seq: u16::from_le_bytes([pkt[6], pkt[7]]),
             state: GamepadState {
-                buttons: u16::from_le_bytes([buf[8], buf[9]]),
-                lt: buf[10],
-                rt: buf[11],
-                lx: i16::from_le_bytes([buf[12], buf[13]]),
-                ly: i16::from_le_bytes([buf[14], buf[15]]),
-                rx: i16::from_le_bytes([buf[16], buf[17]]),
-                ry: i16::from_le_bytes([buf[18], buf[19]]),
+                buttons: u16::from_le_bytes([pkt[8], pkt[9]]),
+                lt: pkt[10],
+                rt: pkt[11],
+                lx: i16::from_le_bytes([pkt[12], pkt[13]]),
+                ly: i16::from_le_bytes([pkt[14], pkt[15]]),
+                rx: i16::from_le_bytes([pkt[16], pkt[17]]),
+                ry: i16::from_le_bytes([pkt[18], pkt[19]]),
             },
         })
     }
 
     fn decode_rumble(buf: &[u8]) -> Result<Self, DecodeError> {
-        if buf.len() < RUMBLE_PACKET_LEN {
+        let slice = buf.get(..RUMBLE_PACKET_LEN).ok_or(DecodeError::Invalid)?;
+        let Ok(pkt) = <&[u8; RUMBLE_PACKET_LEN]>::try_from(slice) else {
             return Err(DecodeError::Invalid);
-        }
+        };
         Ok(Self::Rumble {
-            controller_id: buf[5],
+            controller_id: pkt[5],
             rumble: RumbleState {
-                large: buf[6],
-                small: buf[7],
+                large: pkt[6],
+                small: pkt[7],
             },
         })
     }
 
     pub fn decode_checked(buf: &[u8]) -> Result<Self, DecodeError> {
-        if buf.len() < 6 || buf[0..4] != MAGIC {
+        let header_slice = buf.get(..6).ok_or(DecodeError::Invalid)?;
+        let Ok(header) = <&[u8; 6]>::try_from(header_slice) else {
+            return Err(DecodeError::Invalid);
+        };
+        if header[0..4] != MAGIC {
             return Err(DecodeError::Invalid);
         }
-        match buf[4] {
-            MSG_DISCOVER => Self::check_version(buf[5]).map(|()| Self::Discover),
+        match header[4] {
+            MSG_DISCOVER => Self::check_version(header[5]).map(|()| Self::Discover),
             MSG_OFFER => Self::decode_offer(buf),
             MSG_STATE => Self::decode_state(buf),
             MSG_DISCONNECT => Ok(Self::Disconnect {
-                controller_id: buf[5],
+                controller_id: header[5],
             }),
             MSG_RUMBLE => Self::decode_rumble(buf),
-            MSG_ACK => Self::check_version(buf[5]).map(|()| Self::Ack),
+            MSG_ACK => Self::check_version(header[5]).map(|()| Self::Ack),
             _ => Err(DecodeError::Invalid),
         }
     }

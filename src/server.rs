@@ -163,14 +163,12 @@ fn neutralize_silent_pad(
         Ok(()) => {
             active.applied_state = Some(neutral);
             active.neutralized = true;
-            log_verbose(
+            log_verbose!(
                 verbose,
-                &format!(
-                    "[FAILSAFE] Neutralized pad #{} from {} after {}ms silence",
-                    key.1,
-                    key.0,
-                    silence.as_millis()
-                ),
+                "[FAILSAFE] Neutralized pad #{} from {} after {}ms silence",
+                key.1,
+                key.0,
+                silence.as_millis()
             );
         }
         Err(e) if e.transient => {}
@@ -208,12 +206,11 @@ fn forward_pad_rumble(
     if rumble.large == 0 && rumble.small == 0 {
         let _ = socket.send_to(&pkt, client_addr);
     }
-    log_verbose(
+    log_verbose!(
         verbose,
-        &format!(
-            "[RUMBLE TX] -> {client_addr} pad#{controller_id} large={} small={}",
-            rumble.large, rumble.small
-        ),
+        "[RUMBLE TX] -> {client_addr} pad#{controller_id} large={} small={}",
+        rumble.large,
+        rumble.small
     );
 }
 
@@ -222,10 +219,12 @@ struct Server {
     socket: UdpSocket,
     verbose: Arc<AtomicBool>,
     host_name: String,
+    offer_packet: Vec<u8>,
     pads: HashMap<PadKey, ActivePad>,
     failed_creates: HashMap<PadKey, Instant>,
     recently_disconnected: HashMap<PadKey, (u16, Instant)>,
     client_last_ack: HashMap<SocketAddr, Instant>,
+    expired_buf: Vec<PadKey>,
     bus_needs_reconnect: bool,
     last_recv_warn: Option<Instant>,
     last_mismatch_warn: Option<Instant>,
@@ -278,14 +277,11 @@ impl Server {
     }
 
     fn handle_discover(&self, src: SocketAddr) {
-        let offer = Packet::encode_offer(&self.host_name);
-        let _ = self.socket.send_to(&offer, src);
-        log_verbose(
+        let _ = self.socket.send_to(&self.offer_packet, src);
+        log_verbose!(
             &self.verbose,
-            &format!(
-                "[DISCOVER] Replied to {src} with offer \"{}\"",
-                self.host_name
-            ),
+            "[DISCOVER] Replied to {src} with offer \"{}\"",
+            self.host_name
         );
     }
 
@@ -306,20 +302,25 @@ impl Server {
 
     fn handle_state(&mut self, key: PadKey, seq: u16, state: GamepadState) {
         let now = Instant::now();
-        if self.pads.contains_key(&key) {
-            self.update_existing_pad(key, seq, state, now);
-        } else {
+        if !self.update_existing_pad(key, seq, state, now) {
             self.create_pad(key, seq, state, now);
         }
     }
 
-    fn update_existing_pad(&mut self, key: PadKey, seq: u16, state: GamepadState, now: Instant) {
+    /// Updates an existing virtual pad in place. Returns `false` if `key` is not tracked yet.
+    fn update_existing_pad(
+        &mut self,
+        key: PadKey,
+        seq: u16,
+        state: GamepadState,
+        now: Instant,
+    ) -> bool {
         let (src, controller_id) = key;
         let Some(active) = self.pads.get_mut(&key) else {
-            return;
+            return false;
         };
         if !is_newer_seq(seq, active.last_seq) {
-            return;
+            return true;
         }
         active.last_seq = seq;
         active.last_seen = now;
@@ -327,7 +328,7 @@ impl Server {
 
         if active.applied_state == Some(state) {
             self.ack(src, now);
-            return;
+            return true;
         }
 
         let e = match active.pad.update(state) {
@@ -335,14 +336,18 @@ impl Server {
                 active.applied_state = Some(state);
                 active.consecutive_errors = 0;
                 self.ack(src, now);
-                log_verbose(
+                log_verbose!(
                     &self.verbose,
-                    &format!(
-                        "[RX] {src} pad#{controller_id} seq={seq} btn=0x{:04X} lt={} rt={} L=({},{}) R=({},{})",
-                        state.buttons, state.lt, state.rt, state.lx, state.ly, state.rx, state.ry
-                    ),
+                    "[RX] {src} pad#{controller_id} seq={seq} btn=0x{:04X} lt={} rt={} L=({},{}) R=({},{})",
+                    state.buttons,
+                    state.lt,
+                    state.rt,
+                    state.lx,
+                    state.ly,
+                    state.rx,
+                    state.ry
                 );
-                return;
+                return true;
             }
             Err(e) => e,
         };
@@ -350,10 +355,10 @@ impl Server {
         if e.transient {
             // Driver still finishing pad startup; next packet/keepalive will retry.
             self.ack(src, now);
-            return;
+            return true;
         }
 
-        active.consecutive_errors += 1;
+        active.consecutive_errors = active.consecutive_errors.saturating_add(1);
         let errors = active.consecutive_errors;
         if errors == 1 {
             log_info(&format!(
@@ -368,6 +373,7 @@ impl Server {
             self.failed_creates.insert(key, now);
             self.bus_needs_reconnect = true;
         }
+        true
     }
 
     /// Reconnects the virtual gamepad bus if flagged; returns `false` if the driver is
@@ -496,17 +502,17 @@ impl Server {
                 now.duration_since(*disconnected_at) < DISCONNECT_GRACE
             });
 
-        let mut expired: Vec<PadKey> = Vec::new();
+        self.expired_buf.clear();
         for (&key, active) in &mut self.pads {
             let silence = now.duration_since(active.last_seen);
             if silence > PAD_TIMEOUT {
-                expired.push(key);
+                self.expired_buf.push(key);
             } else if silence > NEUTRALIZE_TIMEOUT && !active.neutralized {
                 neutralize_silent_pad(active, key, silence, &self.verbose);
             }
         }
 
-        for key in expired {
+        for key in self.expired_buf.drain(..) {
             self.pads.remove(&key);
             log_info(&format!(
                 "[-] Virtual pad #{} timed out (from {}, active: {})",
@@ -541,15 +547,18 @@ pub fn run_server(
     log_listen_banner(bind_ip, bound_port, &host_name);
     log_info("[SERVER] Keys: [V] toggle verbose logs | [Q] quit");
 
+    let offer_packet = Packet::encode_offer(&host_name);
     let mut server = Server {
         bus,
         socket,
         verbose,
         host_name,
-        pads: HashMap::new(),
-        failed_creates: HashMap::new(),
-        recently_disconnected: HashMap::new(),
-        client_last_ack: HashMap::new(),
+        offer_packet,
+        pads: HashMap::with_capacity(8),
+        failed_creates: HashMap::with_capacity(4),
+        recently_disconnected: HashMap::with_capacity(4),
+        client_last_ack: HashMap::with_capacity(4),
+        expired_buf: Vec::with_capacity(4),
         bus_needs_reconnect: false,
         last_recv_warn: None,
         last_mismatch_warn: None,
@@ -562,7 +571,7 @@ pub fn run_server(
 
     while running.load(Ordering::Relaxed) {
         match server.socket.recv_from(&mut buf) {
-            Ok((len, src)) => server.handle_recv(&buf[..len], src),
+            Ok((len, src)) => server.handle_recv(buf.get(..len).unwrap_or(&[]), src),
             Err(e) => server.handle_recv_error(&e),
         }
 

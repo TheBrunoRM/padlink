@@ -148,16 +148,34 @@ pub struct DiAxisCaps {
     pub ranges: [DiAxisRange; 8],
 }
 
+/// Stack-allocated list of present axis slot indices (`0..8`), avoiding heap allocations
+/// on the 1000 Hz DirectInput poll hot path.
+struct AxisSlots {
+    slots: [usize; 8],
+    len: usize,
+}
+
+impl AxisSlots {
+    #[inline]
+    fn as_slice(&self) -> &[usize] {
+        self.slots.get(..self.len).unwrap_or_default()
+    }
+}
+
 impl DiAxisCaps {
     /// Returns the sorted slot indices (`0..8`) of all present axes in `DIJOYSTATE`
     /// order (`lX, lY, lZ, lRx, lRy, lRz, slider0, slider1`), matching SDL2's DirectInput
-    /// `a0, a1, ...` numbering.
-    pub fn sdl_axis_slots(&self) -> Vec<usize> {
-        self.present
-            .iter()
-            .enumerate()
-            .filter_map(|(idx, &is_present)| is_present.then_some(idx))
-            .collect()
+    /// `a0, a1, ...` numbering without heap allocation.
+    fn sdl_axis_slots(&self) -> AxisSlots {
+        let mut slots = [0usize; 8];
+        let mut len = 0usize;
+        for (idx, &is_present) in self.present.iter().enumerate() {
+            if is_present && let Some(dst) = slots.get_mut(len) {
+                *dst = idx;
+                len += 1;
+            }
+        }
+        AxisSlots { slots, len }
     }
 }
 
@@ -358,14 +376,19 @@ fn parse_input_source(raw: &str) -> Option<InputSource> {
 /// (`0300xxxx<vid_le>0000<pid_le>0000...` or `0500xxxx<vid_le>0000<pid_le>0000...`,
 /// supporting both classic and SDL 2.26+ CRC-prefixed entries).
 fn parse_sdl_vid_pid(guid_hex: &str) -> Option<(u16, u16)> {
-    if guid_hex.len() != 32 || !(guid_hex.starts_with("0300") || guid_hex.starts_with("0500")) {
+    if guid_hex.len() != 32
+        || !guid_hex.is_ascii()
+        || !(guid_hex.starts_with("0300") || guid_hex.starts_with("0500"))
+    {
         return None;
     }
-    if &guid_hex[12..16] != "0000" || &guid_hex[20..24] != "0000" {
+    if guid_hex.get(12..16) != Some("0000") || guid_hex.get(20..24) != Some("0000") {
         return None;
     }
-    let vid = u16::from_str_radix(&guid_hex[8..12], 16).ok()?.swap_bytes();
-    let pid = u16::from_str_radix(&guid_hex[16..20], 16)
+    let vid = u16::from_str_radix(guid_hex.get(8..12)?, 16)
+        .ok()?
+        .swap_bytes();
+    let pid = u16::from_str_radix(guid_hex.get(16..20)?, 16)
         .ok()?
         .swap_bytes();
     Some((vid, pid))
@@ -405,7 +428,7 @@ impl ControllerMapping {
             vid_pid: parse_sdl_vid_pid(&guid),
             guid,
             name,
-            buttons: Vec::new(),
+            buttons: Vec::with_capacity(16),
             left_trigger: None,
             right_trigger: None,
             left_x: None,
@@ -543,7 +566,7 @@ impl ControllerMapping {
         index: u8,
     ) -> Option<(i32, DiAxisRange)> {
         let slot = *slots.get(usize::from(index))?;
-        (slot < 8).then_some((raw.axes[slot], caps.ranges[slot]))
+        Some((*raw.axes.get(slot)?, *caps.ranges.get(slot)?))
     }
 
     fn eval_axis_button(
@@ -657,32 +680,33 @@ impl ControllerMapping {
     /// DirectInput and SDL Y-axes are down-positive, so `left_y`/`right_y` are inverted
     /// unless overridden with a trailing `~` in the binding.
     pub fn apply(&self, raw: &DiRawState, caps: &DiAxisCaps) -> GamepadState {
-        let slots = caps.sdl_axis_slots();
+        let slots_buf = caps.sdl_axis_slots();
+        let slots = slots_buf.as_slice();
         let mut buttons = 0u16;
         for &(src, mask) in &self.buttons {
-            if Self::eval_button(src, raw, caps, &slots) {
+            if Self::eval_button(src, raw, caps, slots) {
                 buttons |= mask;
             }
         }
 
         let lt = self
             .left_trigger
-            .map_or(0, |s| Self::eval_trigger(s, raw, caps, &slots));
+            .map_or(0, |s| Self::eval_trigger(s, raw, caps, slots));
         let rt = self
             .right_trigger
-            .map_or(0, |s| Self::eval_trigger(s, raw, caps, &slots));
+            .map_or(0, |s| Self::eval_trigger(s, raw, caps, slots));
         let lx = self
             .left_x
-            .map_or(0, |s| Self::eval_stick(s, raw, caps, &slots, false));
+            .map_or(0, |s| Self::eval_stick(s, raw, caps, slots, false));
         let ly = self
             .left_y
-            .map_or(0, |s| Self::eval_stick(s, raw, caps, &slots, true));
+            .map_or(0, |s| Self::eval_stick(s, raw, caps, slots, true));
         let rx = self
             .right_x
-            .map_or(0, |s| Self::eval_stick(s, raw, caps, &slots, false));
+            .map_or(0, |s| Self::eval_stick(s, raw, caps, slots, false));
         let ry = self
             .right_y
-            .map_or(0, |s| Self::eval_stick(s, raw, caps, &slots, true));
+            .map_or(0, |s| Self::eval_stick(s, raw, caps, slots, true));
 
         GamepadState {
             buttons,
@@ -708,9 +732,16 @@ impl ControllerMapping {
 ///   then `lZ`/`lRx` or `lRx`/`lRz` (Y inverted to match XInput up-positive).
 /// - Unused analog axes are never blindly bound to triggers to prevent stuck 50% triggers.
 pub fn map_generic_fallback(raw: &DiRawState, caps: &DiAxisCaps) -> GamepadState {
-    let pressed = |idx: usize| -> bool { (raw.buttons[idx] & 0x80) != 0 };
+    let pressed = |idx: usize| -> bool { raw.buttons.get(idx).is_some_and(|&v| (v & 0x80) != 0) };
+    let has_axis = |slot: usize| -> bool { caps.present.get(slot).copied().unwrap_or(false) };
+    let read_axis = |slot: usize| -> i16 {
+        let (Some(&val), Some(&range)) = (raw.axes.get(slot), caps.ranges.get(slot)) else {
+            return 0;
+        };
+        normalize_axis_signed(val, range)
+    };
 
-    let mut buttons = pov_to_dpad_buttons(raw.povs[0]);
+    let mut buttons = pov_to_dpad_buttons(raw.povs.first().copied().unwrap_or(u32::MAX));
     if pressed(0) {
         buttons |= BTN_Y;
     }
@@ -749,24 +780,24 @@ pub fn map_generic_fallback(raw: &DiRawState, caps: &DiAxisCaps) -> GamepadState
     let rt = if pressed(7) { 255 } else { 0 };
 
     let any_axis = caps.present.iter().any(|&p| p);
-    let lx = if !any_axis || caps.present[AXIS_X] {
-        normalize_axis_signed(raw.axes[AXIS_X], caps.ranges[AXIS_X])
+    let lx = if !any_axis || has_axis(AXIS_X) {
+        read_axis(AXIS_X)
     } else {
         0
     };
-    let ly = if !any_axis || caps.present[AXIS_Y] {
-        invert_i16_axis(normalize_axis_signed(raw.axes[AXIS_Y], caps.ranges[AXIS_Y]))
+    let ly = if !any_axis || has_axis(AXIS_Y) {
+        invert_i16_axis(read_axis(AXIS_Y))
     } else {
         0
     };
 
-    let right_pair = if caps.present[AXIS_Z] && caps.present[AXIS_RZ] {
+    let right_pair = if has_axis(AXIS_Z) && has_axis(AXIS_RZ) {
         Some((AXIS_Z, AXIS_RZ))
-    } else if caps.present[AXIS_RX] && caps.present[AXIS_RY] {
+    } else if has_axis(AXIS_RX) && has_axis(AXIS_RY) {
         Some((AXIS_RX, AXIS_RY))
-    } else if caps.present[AXIS_Z] && caps.present[AXIS_RX] {
+    } else if has_axis(AXIS_Z) && has_axis(AXIS_RX) {
         Some((AXIS_Z, AXIS_RX))
-    } else if caps.present[AXIS_RX] && caps.present[AXIS_RZ] {
+    } else if has_axis(AXIS_RX) && has_axis(AXIS_RZ) {
         Some((AXIS_RX, AXIS_RZ))
     } else if !any_axis {
         Some((AXIS_Z, AXIS_RZ))
@@ -774,17 +805,9 @@ pub fn map_generic_fallback(raw: &DiRawState, caps: &DiAxisCaps) -> GamepadState
         None
     };
 
-    let (rx, ry) = if let Some((rx_slot, ry_slot)) = right_pair {
-        (
-            normalize_axis_signed(raw.axes[rx_slot], caps.ranges[rx_slot]),
-            invert_i16_axis(normalize_axis_signed(
-                raw.axes[ry_slot],
-                caps.ranges[ry_slot],
-            )),
-        )
-    } else {
-        (0, 0)
-    };
+    let (rx, ry) = right_pair.map_or((0, 0), |(rx_slot, ry_slot)| {
+        (read_axis(rx_slot), invert_i16_axis(read_axis(ry_slot)))
+    });
 
     GamepadState {
         buttons,
@@ -827,6 +850,13 @@ const BUILTIN_SDL_MAPPINGS: &[&str] = &[
     "03000000632500002605000000000000,ShanWan PS3/PC Gamepad,a:b2,b:b1,x:b3,y:b0,back:b8,start:b9,leftstick:b10,rightstick:b11,leftshoulder:b4,rightshoulder:b5,lefttrigger:b6,righttrigger:b7,dpup:h0.1,dpdown:h0.4,dpleft:h0.8,dpright:h0.2,leftx:a0,lefty:a1,rightx:a2,righty:a3,platform:Windows",
 ];
 
+#[cfg(target_os = "windows")]
+#[derive(Debug, Clone, Copy)]
+enum MappingRef {
+    User(usize),
+    Builtin(usize),
+}
+
 pub struct MappingDb {
     user_mappings: Vec<ControllerMapping>,
     builtin_mappings: Vec<ControllerMapping>,
@@ -839,43 +869,69 @@ impl MappingDb {
             .flat_map(str::lines)
             .filter_map(ControllerMapping::parse_sdl_line)
             .collect();
-        let builtin_mappings = BUILTIN_SDL_MAPPINGS
-            .iter()
-            .filter_map(|line| ControllerMapping::parse_sdl_line(line))
-            .collect();
+        let mut builtin_mappings = Vec::with_capacity(BUILTIN_SDL_MAPPINGS.len());
+        builtin_mappings.extend(
+            BUILTIN_SDL_MAPPINGS
+                .iter()
+                .filter_map(|line| ControllerMapping::parse_sdl_line(line)),
+        );
         Self {
             user_mappings,
             builtin_mappings,
         }
     }
 
-    fn find_in<'a>(
-        list: &'a [ControllerMapping],
+    fn find_index_in(
+        list: &[ControllerMapping],
         raw_hex: &str,
         sdl_hex: &str,
         vid_pid: (u16, u16),
-    ) -> Option<&'a ControllerMapping> {
+    ) -> Option<usize> {
         if let Some(exact) = list
             .iter()
-            .rev()
-            .find(|m| m.guid == raw_hex || m.guid == sdl_hex)
+            .rposition(|m| m.guid == raw_hex || m.guid == sdl_hex)
         {
             return Some(exact);
         }
         if vid_pid != (0, 0) {
-            return list.iter().rev().find(|m| m.vid_pid == Some(vid_pid));
+            return list.iter().rposition(|m| m.vid_pid == Some(vid_pid));
         }
         None
     }
 
+    #[cfg(target_os = "windows")]
+    fn find_ref(&self, product_guid: RawGuid) -> Option<MappingRef> {
+        let raw_hex = product_guid.raw_hex();
+        let sdl_hex = product_guid.sdl_usb_hex();
+        let vid_pid = product_guid.vid_pid();
+        if let Some(idx) = Self::find_index_in(&self.user_mappings, &raw_hex, &sdl_hex, vid_pid) {
+            return Some(MappingRef::User(idx));
+        }
+        Self::find_index_in(&self.builtin_mappings, &raw_hex, &sdl_hex, vid_pid)
+            .map(MappingRef::Builtin)
+    }
+
+    #[cfg(target_os = "windows")]
+    fn get(&self, id: MappingRef) -> Option<&ControllerMapping> {
+        match id {
+            MappingRef::User(idx) => self.user_mappings.get(idx),
+            MappingRef::Builtin(idx) => self.builtin_mappings.get(idx),
+        }
+    }
+
     /// Looks up a controller mapping by exact GUID (raw or SDL USB GUID) or `(vid, pid)`,
     /// prioritizing user overrides from `SDL_GAMECONTROLLERCONFIG` over built-in profiles.
+    #[cfg(test)]
     pub fn find(&self, product_guid: RawGuid) -> Option<&ControllerMapping> {
         let raw_hex = product_guid.raw_hex();
         let sdl_hex = product_guid.sdl_usb_hex();
         let vid_pid = product_guid.vid_pid();
-        Self::find_in(&self.user_mappings, &raw_hex, &sdl_hex, vid_pid)
-            .or_else(|| Self::find_in(&self.builtin_mappings, &raw_hex, &sdl_hex, vid_pid))
+        Self::find_index_in(&self.user_mappings, &raw_hex, &sdl_hex, vid_pid)
+            .and_then(|i| self.user_mappings.get(i))
+            .or_else(|| {
+                Self::find_index_in(&self.builtin_mappings, &raw_hex, &sdl_hex, vid_pid)
+                    .and_then(|i| self.builtin_mappings.get(i))
+            })
     }
 
     #[cfg(test)]
@@ -975,8 +1031,8 @@ mod win {
             ),
         ];
 
-        for (i, (guid, ofs)) in axis_defs.into_iter().enumerate() {
-            objs[i] = DIOBJECTDATAFORMAT {
+        for (dst, (guid, ofs)) in objs.iter_mut().zip(axis_defs) {
+            *dst = DIOBJECTDATAFORMAT {
                 pguid: guid,
                 dwOfs: ofs as u32,
                 dwType: DIDFT_AXIS | DIDFT_ANYINSTANCE | DIDFT_OPTIONAL,
@@ -985,23 +1041,27 @@ mod win {
         }
 
         let pov_base = offset_of!(DIJOYSTATE, rgdwPOV);
-        for i in 0..4 {
-            objs[8 + i] = DIOBJECTDATAFORMAT {
-                pguid: &GUID_POV,
-                dwOfs: (pov_base + i * size_of::<u32>()) as u32,
-                dwType: DIDFT_POV | DIDFT_ANYINSTANCE | DIDFT_OPTIONAL,
-                dwFlags: 0,
-            };
+        if let Some(pov_objs) = objs.get_mut(8..12) {
+            for (i, dst) in pov_objs.iter_mut().enumerate() {
+                *dst = DIOBJECTDATAFORMAT {
+                    pguid: &GUID_POV,
+                    dwOfs: (pov_base + i * size_of::<u32>()) as u32,
+                    dwType: DIDFT_POV | DIDFT_ANYINSTANCE | DIDFT_OPTIONAL,
+                    dwFlags: 0,
+                };
+            }
         }
 
         let btn_base = offset_of!(DIJOYSTATE, rgbButtons);
-        for i in 0..32 {
-            objs[12 + i] = DIOBJECTDATAFORMAT {
-                pguid: core::ptr::null(),
-                dwOfs: (btn_base + i) as u32,
-                dwType: DIDFT_BUTTON | DIDFT_ANYINSTANCE | DIDFT_OPTIONAL,
-                dwFlags: 0,
-            };
+        if let Some(btn_objs) = objs.get_mut(12..44) {
+            for (i, dst) in btn_objs.iter_mut().enumerate() {
+                *dst = DIOBJECTDATAFORMAT {
+                    pguid: core::ptr::null(),
+                    dwOfs: (btn_base + i) as u32,
+                    dwType: DIDFT_BUTTON | DIDFT_ANYINSTANCE | DIDFT_OPTIONAL,
+                    dwFlags: 0,
+                };
+            }
         }
 
         objs
@@ -1164,8 +1224,8 @@ mod win {
         } else if guid_type == GUID_RzAxis {
             Some(AXIS_RZ)
         } else if guid_type == GUID_Slider {
-            let slot = AXIS_SLIDER0 + *slider_seen;
-            *slider_seen += 1;
+            let slot = AXIS_SLIDER0.saturating_add(*slider_seen);
+            *slider_seen = slider_seen.saturating_add(1);
             (slot <= AXIS_SLIDER1).then_some(slot)
         } else {
             None
@@ -1183,13 +1243,19 @@ mod win {
             let obj = &*lpddoi;
             let ctx = &mut *(pvref.cast::<AxisEnumContext<'_>>());
             if (obj.dwType & DIDFT_POV) != 0 || obj.guidType == GUID_POV {
-                ctx.pov_count = (ctx.pov_count + 1).min(4);
+                ctx.pov_count = ctx.pov_count.saturating_add(1).min(4);
                 return BOOL(DIENUM_CONTINUE as i32);
             }
             let Some(slot) = axis_slot_for_object(obj.guidType, &mut ctx.slider_seen) else {
                 return BOOL(DIENUM_CONTINUE as i32);
             };
-            ctx.caps.present[slot] = true;
+            let (Some(present_slot), Some(range_slot)) = (
+                ctx.caps.present.get_mut(slot),
+                ctx.caps.ranges.get_mut(slot),
+            ) else {
+                return BOOL(DIENUM_CONTINUE as i32);
+            };
+            *present_slot = true;
 
             let mut range = DIPROPRANGE {
                 diph: DIPROPHEADER {
@@ -1207,7 +1273,7 @@ mod win {
                 .SetProperty(DIPROP_RANGE_PTR, &mut range.diph)
                 .is_ok()
             {
-                ctx.caps.ranges[slot] = DiAxisRange {
+                *range_slot = DiAxisRange {
                     min: -32768,
                     max: 32767,
                 };
@@ -1216,12 +1282,12 @@ mod win {
                 .GetProperty(DIPROP_RANGE_PTR, &mut range.diph)
                 .is_ok()
             {
-                ctx.caps.ranges[slot] = DiAxisRange {
+                *range_slot = DiAxisRange {
                     min: range.lMin,
                     max: range.lMax,
                 };
             } else {
-                ctx.caps.ranges[slot] = DiAxisRange::DEFAULT;
+                *range_slot = DiAxisRange::DEFAULT;
             }
         }
         BOOL(DIENUM_CONTINUE as i32)
@@ -1242,8 +1308,8 @@ mod win {
 
     fn joystate_to_raw(js: &DIJOYSTATE, pov_count: usize) -> DiRawState {
         let mut povs = js.rgdwPOV;
-        for slot in &mut povs[pov_count.min(4)..] {
-            *slot = u32::MAX;
+        if let Some(tail) = povs.get_mut(pov_count.min(4)..) {
+            tail.fill(u32::MAX);
         }
         DiRawState {
             axes: [
@@ -1265,7 +1331,7 @@ mod win {
         device: IDirectInputDevice8W,
         caps: DiAxisCaps,
         pov_count: usize,
-        mapping: Option<ControllerMapping>,
+        mapping: Option<MappingRef>,
     }
 
     impl Drop for DiDevice {
@@ -1417,7 +1483,7 @@ mod win {
             let pov_count = ctx.pov_count;
 
             let _ = unsafe { device.Acquire() };
-            let mapping = self.mappings.find(info.product_guid).cloned();
+            let mapping = self.mappings.find_ref(info.product_guid);
 
             Some(DiDevice {
                 device,
@@ -1445,8 +1511,8 @@ mod win {
             };
 
             discovered.retain(|d| !is_xinput_guid(d.product_guid, &xinput_vid_pids));
-            let present_guids: HashSet<RawGuid> =
-                discovered.iter().map(|d| d.instance_guid).collect();
+            let mut present_guids = HashSet::with_capacity(discovered.len());
+            present_guids.extend(discovered.iter().map(|d| d.instance_guid));
 
             let removed: Vec<RawGuid> = self
                 .devices
@@ -1458,13 +1524,16 @@ mod win {
                 self.devices.remove(guid);
             }
 
-            let mut added = Vec::new();
+            let mut added = Vec::with_capacity(discovered.len());
             for info in discovered {
                 if self.devices.contains_key(&info.instance_guid) {
                     continue;
                 }
                 if let Some(dev) = self.open_device(&info) {
-                    let profile = dev.mapping.as_ref().map(|m| m.name.clone());
+                    let profile = dev
+                        .mapping
+                        .and_then(|mref| self.mappings.get(mref))
+                        .map(|m| m.name.clone());
                     self.devices.insert(info.instance_guid, dev);
                     added.push(DiAddedDevice {
                         guid: info.instance_guid,
@@ -1505,9 +1574,9 @@ mod win {
             Self::read_di_state_once(device, js)
         }
 
-        fn map_di_state(dev: &DiDevice, js: &DIJOYSTATE) -> GamepadState {
+        fn map_di_state(mappings: &MappingDb, dev: &DiDevice, js: &DIJOYSTATE) -> GamepadState {
             let raw = joystate_to_raw(js, dev.pov_count);
-            dev.mapping.as_ref().map_or_else(
+            dev.mapping.and_then(|mref| mappings.get(mref)).map_or_else(
                 || map_generic_fallback(&raw, &dev.caps),
                 |mapping| mapping.apply(&raw, &dev.caps),
             )
@@ -1522,7 +1591,7 @@ mod win {
                 ..Default::default()
             };
             let outcome = match Self::read_di_state(&dev.device, &mut js) {
-                Ok(()) => PollOutcome::State(Self::map_di_state(dev, &js)),
+                Ok(()) => PollOutcome::State(Self::map_di_state(&self.mappings, dev, &js)),
                 Err(e) if e.code() == HRESULT(DIERR_UNPLUGGED) => PollOutcome::Disconnected,
                 Err(_) => PollOutcome::TransientSkip,
             };

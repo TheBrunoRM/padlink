@@ -108,7 +108,10 @@ pub fn map_xinput_gamepad(g: RawXInputGamepad) -> GamepadState {
 /// Scales 8-bit protocol motor intensities (`0..=255`) into 16-bit XInput motor speeds (`0..=65535`).
 #[inline]
 pub fn rumble_to_xinput_motors(rumble: RumbleState) -> (u16, u16) {
-    (u16::from(rumble.large) * 257, u16::from(rumble.small) * 257)
+    (
+        u16::from(rumble.large).saturating_mul(257),
+        u16::from(rumble.small).saturating_mul(257),
+    )
 }
 
 /// Tracks the safety timeout for continuous non-zero rumble so motors never get stuck on
@@ -236,14 +239,15 @@ mod win {
 
             let mut out = [SlotPoll::Skipped; XINPUT_MAX_SLOTS];
             for (slot, result) in out.iter_mut().enumerate() {
-                if !self.connected[slot] && !rescan_disconnected {
+                let was_connected = self.connected.get(slot).copied().unwrap_or(false);
+                if !was_connected && !rescan_disconnected {
                     continue;
                 }
 
                 let (res, state) = self.query_slot(slot);
                 if res == ERROR_SUCCESS.0 {
                     *result = self.on_slot_connected(slot, &state);
-                } else if self.connected[slot] {
+                } else if was_connected {
                     *result = self.on_slot_disconnected(slot);
                 }
             }
@@ -263,10 +267,17 @@ mod win {
         }
 
         fn on_slot_connected(&mut self, slot: usize, state: &XINPUT_STATE) -> SlotPoll {
-            self.connected[slot] = true;
-            if self.last_packet_number[slot] != Some(state.dwPacketNumber) {
+            let (Some(conn), Some(last_pkt), Some(last_st)) = (
+                self.connected.get_mut(slot),
+                self.last_packet_number.get_mut(slot),
+                self.last_state.get_mut(slot),
+            ) else {
+                return SlotPoll::Skipped;
+            };
+            *conn = true;
+            if *last_pkt != Some(state.dwPacketNumber) {
                 let g = state.Gamepad;
-                self.last_state[slot] = map_xinput_gamepad(RawXInputGamepad {
+                *last_st = map_xinput_gamepad(RawXInputGamepad {
                     buttons: g.wButtons.0,
                     left_trigger: g.bLeftTrigger,
                     right_trigger: g.bRightTrigger,
@@ -275,25 +286,32 @@ mod win {
                     thumb_rx: g.sThumbRX,
                     thumb_ry: g.sThumbRY,
                 });
-                self.last_packet_number[slot] = Some(state.dwPacketNumber);
+                *last_pkt = Some(state.dwPacketNumber);
             }
-            SlotPoll::Connected(self.last_state[slot])
+            SlotPoll::Connected(*last_st)
         }
 
         fn on_slot_disconnected(&mut self, slot: usize) -> SlotPoll {
-            self.connected[slot] = false;
-            self.last_packet_number[slot] = None;
-            self.last_state[slot] = GamepadState::default();
-            self.rumble_timers[slot].clear();
+            if let Some(conn) = self.connected.get_mut(slot) {
+                *conn = false;
+            }
+            if let Some(last_pkt) = self.last_packet_number.get_mut(slot) {
+                *last_pkt = None;
+            }
+            if let Some(last_st) = self.last_state.get_mut(slot) {
+                *last_st = GamepadState::default();
+            }
+            if let Some(timer) = self.rumble_timers.get_mut(slot) {
+                timer.clear();
+            }
             SlotPoll::Disconnected
         }
 
         pub fn set_rumble(&mut self, slot: u8, rumble: RumbleState, now: Instant) {
-            let idx = usize::from(slot);
-            if idx >= XINPUT_MAX_SLOTS {
+            let Some(timer) = self.rumble_timers.get_mut(usize::from(slot)) else {
                 return;
-            }
-            self.rumble_timers[idx].set(rumble, now);
+            };
+            timer.set(rumble, now);
             let (left, right) = rumble_to_xinput_motors(rumble);
             let vib = XINPUT_VIBRATION {
                 wLeftMotorSpeed: left,
@@ -304,8 +322,12 @@ mod win {
 
         pub fn tick_rumble_safety(&mut self, now: Instant) -> [bool; XINPUT_MAX_SLOTS] {
             let mut expired = [false; XINPUT_MAX_SLOTS];
-            for (slot, flag) in expired.iter_mut().enumerate() {
-                if self.rumble_timers[slot].take_expired(now) {
+            for (slot, (flag, timer)) in expired
+                .iter_mut()
+                .zip(self.rumble_timers.iter_mut())
+                .enumerate()
+            {
+                if timer.take_expired(now) {
                     let vib = XINPUT_VIBRATION::default();
                     let _ = unsafe { XInputSetState(slot as u32, &vib) };
                     *flag = true;
