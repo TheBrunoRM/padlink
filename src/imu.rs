@@ -5,8 +5,10 @@
 //! Uses `hidapi` in user-space read mode (no extra kernel drivers) without interfering
 //! with standard button/axis polling (`XInput`/`DirectInput` on Windows or `gilrs` on Linux).
 
+use crate::log::log_info;
 use crate::protocol::ImuState;
 use hidapi::{HidApi, HidDevice};
+use std::collections::HashSet;
 use std::ffi::CString;
 use std::time::{Duration, Instant};
 
@@ -187,16 +189,19 @@ fn enable_imu_reporting(device: &HidDevice, kind: ImuDeviceKind) {
 
 pub struct ImuManager {
     api: Option<HidApi>,
+    api_init_attempted: bool,
     devices: Vec<OpenImuDevice>,
+    open_warned: HashSet<CString>,
     last_scan: Option<Instant>,
 }
 
 impl ImuManager {
     pub fn new() -> Self {
-        let api = HidApi::new().ok();
         Self {
-            api,
+            api: None,
+            api_init_attempted: false,
             devices: Vec::new(),
+            open_warned: HashSet::new(),
             last_scan: None,
         }
     }
@@ -206,13 +211,33 @@ impl ImuManager {
         !self.devices.is_empty()
     }
 
+    pub fn active_count(&self) -> usize {
+        self.devices.len()
+    }
+
     pub fn clear(&mut self) {
         self.devices.clear();
+        self.open_warned.clear();
         self.last_scan = None;
     }
 
     pub fn request_rescan(&mut self) {
         self.last_scan = None;
+    }
+
+    fn ensure_api(&mut self) -> Option<&mut HidApi> {
+        if !self.api_init_attempted {
+            self.api_init_attempted = true;
+            match HidApi::new() {
+                Ok(api) => self.api = Some(api),
+                Err(e) => {
+                    log_info(&format!(
+                        "[WARN] HID IMU reader unavailable ({e}); DS4 buttons/sticks will still work without gyro/accel."
+                    ));
+                }
+            }
+        }
+        self.api.as_mut()
     }
 
     /// Refreshes HID IMU devices periodically and drains pending raw reports without blocking.
@@ -253,6 +278,9 @@ impl ImuManager {
     }
 
     fn scan_devices(&mut self) {
+        if self.ensure_api().is_none() {
+            return;
+        }
         let Some(ref mut api) = self.api else {
             return;
         };
@@ -282,17 +310,35 @@ impl ImuManager {
         }
 
         for (path, vid, pid, kind) in candidates {
-            if let Ok(device) = api.open_path(&path) {
-                enable_imu_reporting(&device, kind);
-                if device.set_blocking_mode(false).is_ok() {
-                    self.devices.push(OpenImuDevice {
-                        path,
-                        vid,
-                        pid,
-                        kind,
-                        device,
-                        latest: ImuReading::default(),
-                    });
+            match api.open_path(&path) {
+                Ok(device) => {
+                    enable_imu_reporting(&device, kind);
+                    if device.set_blocking_mode(false).is_ok() {
+                        self.open_warned.remove(&path);
+                        log_info(&format!(
+                            "[IMU] Attached {kind:?} gyro/accel sensor ({vid:04x}:{pid:04x})"
+                        ));
+                        self.devices.push(OpenImuDevice {
+                            path,
+                            vid,
+                            pid,
+                            kind,
+                            device,
+                            latest: ImuReading::default(),
+                        });
+                    }
+                }
+                Err(e) => {
+                    if self.open_warned.insert(path) {
+                        #[cfg(target_os = "linux")]
+                        log_info(&format!(
+                            "[WARN] Found {kind:?} ({vid:04x}:{pid:04x}) but could not open HID IMU ({e}). Ensure read/write access to /dev/hidraw*."
+                        ));
+                        #[cfg(not(target_os = "linux"))]
+                        log_info(&format!(
+                            "[WARN] Found {kind:?} ({vid:04x}:{pid:04x}) but could not open HID IMU ({e}). Close exclusive HID tools (e.g. DS4Windows) if gyro is missing."
+                        ));
+                    }
                 }
             }
         }

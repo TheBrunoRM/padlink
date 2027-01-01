@@ -381,6 +381,91 @@ impl Packet {
     }
 }
 
+/// Formats a `GamepadState::buttons` bitmask into a compact human-readable list
+/// (e.g. `"A+RB+UP"` or `"none"`). Intended for status snapshots and `--inspect`, not hot paths.
+pub fn format_buttons(buttons: u16) -> String {
+    if buttons == 0 {
+        return "none".to_string();
+    }
+    const LABELS: [(u16, &str); 16] = [
+        (BTN_A, "A"),
+        (BTN_B, "B"),
+        (BTN_X, "X"),
+        (BTN_Y, "Y"),
+        (BTN_LB, "LB"),
+        (BTN_RB, "RB"),
+        (BTN_BACK, "BACK"),
+        (BTN_START, "START"),
+        (BTN_GUIDE, "GUIDE"),
+        (BTN_LS, "LS"),
+        (BTN_RS, "RS"),
+        (BTN_DPAD_UP, "UP"),
+        (BTN_DPAD_DOWN, "DOWN"),
+        (BTN_DPAD_LEFT, "LEFT"),
+        (BTN_DPAD_RIGHT, "RIGHT"),
+        (BTN_TOUCHPAD, "TOUCH"),
+    ];
+    let mut out = String::new();
+    for (mask, name) in LABELS {
+        if (buttons & mask) != 0 {
+            if !out.is_empty() {
+                out.push('+');
+            }
+            out.push_str(name);
+        }
+    }
+    out
+}
+
+fn apply_radial_deadzone_pair(x: i16, y: i16, deadzone_pct: u8) -> (i16, i16) {
+    if deadzone_pct == 0 || (x == 0 && y == 0) {
+        return (x, y);
+    }
+    let threshold = (f64::from(deadzone_pct.min(90)) / 100.0).clamp(0.0, 0.9);
+    let nx = if x >= 0 {
+        f64::from(x) / 32767.0
+    } else {
+        f64::from(x) / 32768.0
+    };
+    let ny = if y >= 0 {
+        f64::from(y) / 32767.0
+    } else {
+        f64::from(y) / 32768.0
+    };
+    let mag = (nx * nx + ny * ny).sqrt();
+    if mag <= threshold {
+        return (0, 0);
+    }
+    let clamped_mag = mag.min(1.0);
+    let rescaled = ((clamped_mag - threshold) / (1.0 - threshold)).clamp(0.0, 1.0);
+    let scale = rescaled / mag;
+    let to_i16 = |v: f64| -> i16 {
+        let c = v.clamp(-1.0, 1.0);
+        if c >= 0.0 {
+            (c * 32767.0).round() as i16
+        } else {
+            (c * 32768.0).round() as i16
+        }
+    };
+    (to_i16(nx * scale), to_i16(ny * scale))
+}
+
+/// Applies an optional radial stick deadzone (`0..=90` percent) with smooth range rescaling.
+/// When `deadzone_pct == 0`, returns `state` bit-for-bit untouched.
+#[inline]
+pub fn apply_stick_deadzone(mut state: GamepadState, deadzone_pct: u8) -> GamepadState {
+    if deadzone_pct == 0 {
+        return state;
+    }
+    let (lx, ly) = apply_radial_deadzone_pair(state.lx, state.ly, deadzone_pct);
+    let (rx, ry) = apply_radial_deadzone_pair(state.rx, state.ry, deadzone_pct);
+    state.lx = lx;
+    state.ly = ly;
+    state.rx = rx;
+    state.ry = ry;
+    state
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -555,5 +640,48 @@ mod tests {
             Packet::decode_checked(&short_ds4),
             Err(DecodeError::Invalid)
         );
+    }
+
+    #[test]
+    fn format_buttons_lists_pressed_flags() {
+        assert_eq!(format_buttons(0), "none");
+        assert_eq!(format_buttons(BTN_A), "A");
+        assert_eq!(
+            format_buttons(BTN_A | BTN_RB | BTN_DPAD_UP | BTN_TOUCHPAD),
+            "A+RB+UP+TOUCH"
+        );
+    }
+
+    #[test]
+    fn apply_stick_deadzone_preserves_zero_and_rescales_smoothly() {
+        let raw = GamepadState {
+            buttons: BTN_A,
+            lt: 100,
+            rt: 200,
+            lx: 1500,
+            ly: -1500,
+            rx: 32767,
+            ry: 0,
+        };
+        assert_eq!(apply_stick_deadzone(raw, 0), raw);
+
+        // ~6.5% radial magnitude on left stick is zeroed by a 10% deadzone,
+        // while full deflection on right stick stays at 32767.
+        let filtered = apply_stick_deadzone(raw, 10);
+        assert_eq!(filtered.buttons, BTN_A);
+        assert_eq!(filtered.lt, 100);
+        assert_eq!(filtered.rt, 200);
+        assert_eq!((filtered.lx, filtered.ly), (0, 0));
+        assert_eq!((filtered.rx, filtered.ry), (32767, 0));
+
+        // Negative full deflection preserves -32768.
+        let neg = apply_stick_deadzone(
+            GamepadState {
+                lx: i16::MIN,
+                ..Default::default()
+            },
+            15,
+        );
+        assert_eq!(neg.lx, i16::MIN);
     }
 }

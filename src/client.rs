@@ -7,15 +7,41 @@ use gilrs::ev::filter::{Filter, axis_dpad_to_button};
 #[cfg(not(target_os = "windows"))]
 use gilrs::ff::{BaseEffect, BaseEffectType, Effect, EffectBuilder, Repeat, Replay, Ticks};
 #[cfg(not(target_os = "windows"))]
-use gilrs::{Axis, Button, Event, EventType, Gamepad, GamepadId, Gilrs, GilrsBuilder};
+use gilrs::{
+    Axis, Button, Event, EventType, Gamepad, GamepadId, Gilrs, GilrsBuilder, MappingSource,
+};
 use if_addrs::IfAddr;
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
+
+const GAMECONTROLLERDB_FILENAME: &str = "gamecontrollerdb.txt";
+
+/// Loads a user-provided SDL `gamecontrollerdb.txt` from either the directory containing the
+/// `padwarp` binary or the current working directory. Returns `(display_path, contents)`.
+pub(crate) fn load_local_gamecontrollerdb() -> Option<(String, String)> {
+    let mut candidates: Vec<PathBuf> = Vec::with_capacity(2);
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        candidates.push(dir.join(GAMECONTROLLERDB_FILENAME));
+    }
+    candidates.push(PathBuf::from(GAMECONTROLLERDB_FILENAME));
+
+    for path in candidates {
+        if let Ok(contents) = std::fs::read_to_string(&path)
+            && !contents.trim().is_empty()
+        {
+            return Some((path.display().to_string(), contents));
+        }
+    }
+    None
+}
 
 const KEEPALIVE_INTERVAL: Duration = Duration::from_millis(40);
 const MIN_ANALOG_INTERVAL: Duration = Duration::from_millis(2);
@@ -64,6 +90,7 @@ struct TrackedPad {
     name: String,
     backend_tag: &'static str,
     vid_pid: Option<(u16, u16)>,
+    detail: String,
     last_state: GamepadState,
     last_imu: ImuState,
     last_mode: EmulationMode,
@@ -94,19 +121,93 @@ struct ClientSession<'a> {
     tracked: HashMap<LocalPadKey, TrackedPad>,
     last_seq_by_net_id: [u16; 256],
     first_stream_at: Option<Instant>,
+    deadzone: u8,
+    tx_packets: u64,
+    rx_packets: u64,
     verbose: &'a AtomicBool,
     tx_monitor: UdpTxMonitor,
 }
 
 impl<'a> ClientSession<'a> {
-    fn new(socket: &'a UdpSocket, verbose: &'a AtomicBool) -> Self {
+    fn new(socket: &'a UdpSocket, verbose: &'a AtomicBool, deadzone: u8) -> Self {
         Self {
             socket,
             tracked: HashMap::with_capacity(8),
             last_seq_by_net_id: [0u16; 256],
             first_stream_at: None,
+            deadzone,
+            tx_packets: 0,
+            rx_packets: 0,
             verbose,
             tx_monitor: UdpTxMonitor::default(),
+        }
+    }
+
+    fn log_status(
+        &self,
+        server_addr: SocketAddr,
+        heartbeat: &HeartbeatState,
+        mode: EmulationMode,
+        imu_count: usize,
+        now: Instant,
+    ) {
+        let link = match heartbeat.last_server_ack {
+            Some(t) if !heartbeat.server_unreachable_warned => {
+                format!(
+                    "CONNECTED (last reply {:.1}s ago)",
+                    now.duration_since(t).as_secs_f32()
+                )
+            }
+            Some(t) => format!(
+                "UNREACHABLE (last reply {:.1}s ago)",
+                now.duration_since(t).as_secs_f32()
+            ),
+            None if heartbeat.server_unreachable_warned => "UNREACHABLE (no reply)".to_string(),
+            None => "WAITING FOR SERVER REPLY".to_string(),
+        };
+        let imu_part = if mode.is_ds4() {
+            format!(" | imu_sensors={imu_count}")
+        } else {
+            String::new()
+        };
+        log_info(&format!(
+            "[STATUS] Client -> {server_addr} ({link}) | mode={} | deadzone={}% | tx={} rx={}{imu_part}",
+            mode.label(),
+            self.deadzone,
+            self.tx_packets,
+            self.rx_packets
+        ));
+        if self.tracked.is_empty() {
+            log_info("  (no local controllers detected)");
+            return;
+        }
+        let mut pads: Vec<&TrackedPad> = self.tracked.values().collect();
+        pads.sort_by_key(|p| p.net_id);
+        for pad in pads {
+            let vp = pad
+                .vid_pid
+                .map_or_else(|| "n/a".to_string(), |(v, p)| format!("{v:04x}:{p:04x}"));
+            let tag = if pad.backend_tag.is_empty() {
+                ""
+            } else {
+                pad.backend_tag
+            };
+            let st = pad.last_state;
+            let btns = format_buttons(st.buttons);
+            log_info(&format!(
+                "  pad#{} {tag} \"{}\" [vid:pid={vp}, {}] | btn={btns} lt={} rt={} L=({},{}) R=({},{}) rumble=({},{})",
+                pad.net_id,
+                pad.name,
+                pad.detail,
+                st.lt,
+                st.rt,
+                st.lx,
+                st.ly,
+                st.rx,
+                st.ry,
+                pad.last_rumble.large,
+                pad.last_rumble.small
+            ));
         }
     }
 
@@ -141,6 +242,7 @@ impl<'a> ClientSession<'a> {
             }
             None => 1,
         };
+        let state = apply_stick_deadzone(state, self.deadzone);
         if mode.is_ds4() {
             let pkt = Packet::encode_state_ds4(net_id, seq, state, imu);
             self.tx_monitor.record_result(
@@ -156,6 +258,7 @@ impl<'a> ClientSession<'a> {
                 "UDP state send error",
             );
         }
+        self.tx_packets = self.tx_packets.saturating_add(1);
         self.first_stream_at.get_or_insert_with(Instant::now);
         if meta.backend_tag.is_empty() {
             log_info(&format!(
@@ -176,6 +279,7 @@ impl<'a> ClientSession<'a> {
                 name: meta.name,
                 backend_tag: meta.backend_tag,
                 vid_pid: meta.vid_pid,
+                detail: meta.detail.to_string(),
                 last_state: state,
                 last_imu: imu,
                 last_mode: mode,
@@ -228,13 +332,16 @@ fn send_pad_state(
     socket: &UdpSocket,
     pad: &mut TrackedPad,
     last_seq_by_net_id: &mut [u16; 256],
+    tx_packets: &mut u64,
     tx_monitor: &mut UdpTxMonitor,
     verbose: &AtomicBool,
+    deadzone: u8,
     mode: EmulationMode,
     new_state: GamepadState,
     new_imu: ImuState,
     now: Instant,
 ) {
+    let new_state = apply_stick_deadzone(new_state, deadzone);
     let elapsed = now.duration_since(pad.last_sent);
     let mode_changed = mode != pad.last_mode;
     let imu_changed = mode.is_ds4() && new_imu != pad.last_imu;
@@ -258,15 +365,19 @@ fn send_pad_state(
     if mode.is_ds4() {
         let pkt = Packet::encode_state_ds4(pad.net_id, pad.seq, new_state, new_imu);
         tx_monitor.record_result(socket.send(&pkt), WARN_LOG_COOLDOWN, "UDP state send error");
+        *tx_packets = tx_packets.saturating_add(1);
         if buttons_changed {
             tx_monitor.record_result(socket.send(&pkt), WARN_LOG_COOLDOWN, "UDP state send error");
+            *tx_packets = tx_packets.saturating_add(1);
         }
     } else {
         let pkt = Packet::encode_state(pad.net_id, pad.seq, new_state);
         tx_monitor.record_result(socket.send(&pkt), WARN_LOG_COOLDOWN, "UDP state send error");
+        *tx_packets = tx_packets.saturating_add(1);
         // Redundant instant send on button edges so a dropped UDP packet never leaves a button stuck
         if buttons_changed {
             tx_monitor.record_result(socket.send(&pkt), WARN_LOG_COOLDOWN, "UDP state send error");
+            *tx_packets = tx_packets.saturating_add(1);
         }
     }
 
@@ -427,6 +538,18 @@ pub fn discover_servers(port: u16) -> io::Result<Vec<DiscoveredServer>> {
         process_discovery_reply(datagram, src, &mut seen, &mut mismatch_warned, &mut found);
     }
 
+    if found.is_empty() {
+        let target_list = targets
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(", ");
+        log_info(&format!("[DISCOVER] Probed broadcast targets: {target_list}"));
+        log_info(&format!(
+            "[DISCOVER] Tip: verify padwarp --server is running, UDP port {port} is allowed in firewall, and both devices are on the same LAN subnet (or press [M] for manual IP)."
+        ));
+    }
+
     found.sort_by(|a, b| {
         a.hostname
             .cmp(&b.hostname)
@@ -510,6 +633,70 @@ fn axis_trigger_to_unit(val: f32) -> f32 {
     ((val + 1.0) * 0.5).clamp(0.0, 1.0)
 }
 
+#[cfg(any(target_os = "linux", test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FallbackEvdevBtn {
+    Mask(u16),
+    LeftTrigger,
+    RightTrigger,
+}
+
+/// Decodes a `gilrs::ev::Code::into_u32()` value on Linux into `(evdev_type, evdev_code)`.
+#[cfg(any(target_os = "linux", test))]
+#[inline]
+fn decode_linux_evdev_code(raw: u32) -> (u16, u16) {
+    ((raw >> 16) as u16, (raw & 0xFFFF) as u16)
+}
+
+/// Generic fallback button mapping for unmapped Linux evdev controllers (`MappingSource::None`):
+/// supports both standard `BTN_GAMEPAD` (`0x130..=0x13e`) and classic 12-button PS2-style USB
+/// `BTN_JOYSTICK` (`0x120..=0x12c`) layouts used by DragonRise, Twin USB, and generic clones.
+#[cfg(any(target_os = "linux", test))]
+fn fallback_linux_evdev_button(ev_code: u16) -> Option<FallbackEvdevBtn> {
+    use FallbackEvdevBtn::{LeftTrigger, Mask, RightTrigger};
+    match ev_code {
+        // Standard Linux BTN_GAMEPAD (0x130..=0x13e)
+        0x130 => Some(Mask(BTN_A)),
+        0x131 => Some(Mask(BTN_B)),
+        0x133 => Some(Mask(BTN_Y)),
+        0x134 => Some(Mask(BTN_X)),
+        0x136 => Some(Mask(BTN_LB)),
+        0x137 => Some(Mask(BTN_RB)),
+        0x138 => Some(LeftTrigger),
+        0x139 => Some(RightTrigger),
+        0x13a => Some(Mask(BTN_BACK)),
+        0x13b => Some(Mask(BTN_START)),
+        0x13c => Some(Mask(BTN_GUIDE)),
+        0x13d => Some(Mask(BTN_LS)),
+        0x13e => Some(Mask(BTN_RS)),
+        // Classic 12-button generic USB joystick (BTN_TRIGGER..BTN_BASE6, 0x120..=0x12c)
+        0x120 => Some(Mask(BTN_Y)),
+        0x121 => Some(Mask(BTN_B)),
+        0x122 => Some(Mask(BTN_A)),
+        0x123 => Some(Mask(BTN_X)),
+        0x124 => Some(Mask(BTN_LB)),
+        0x125 => Some(Mask(BTN_RB)),
+        0x126 => Some(LeftTrigger),
+        0x127 => Some(RightTrigger),
+        0x128 => Some(Mask(BTN_BACK)),
+        0x129 => Some(Mask(BTN_START)),
+        0x12a => Some(Mask(BTN_LS)),
+        0x12b => Some(Mask(BTN_RS)),
+        0x12c => Some(Mask(BTN_GUIDE)),
+        _ => None,
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn format_uuid_hex(uuid: [u8; 16]) -> String {
+    use std::fmt::Write;
+    let mut out = String::with_capacity(32);
+    for b in uuid {
+        let _ = write!(out, "{b:02x}");
+    }
+    out
+}
+
 /// Maps a pressed gilrs digital button to its protocol `BTN_*` bit (`0` if unmapped).
 #[cfg(not(target_os = "windows"))]
 fn gilrs_button_mask(btn: Button) -> u16 {
@@ -546,14 +733,27 @@ fn read_gamepad_state(gamepad: &Gamepad<'_>) -> GamepadState {
     let mut dpad_y: f32 = 0.0;
 
     for (code, data) in gamepad.state().buttons() {
-        let Some(AxisOrBtn::Btn(btn)) = gamepad.axis_or_btn_name(code) else {
+        if let Some(AxisOrBtn::Btn(btn)) = gamepad.axis_or_btn_name(code) {
+            match btn {
+                Button::LeftTrigger2 => lt_f = lt_f.max(finite_or_zero(data.value())),
+                Button::RightTrigger2 => rt_f = rt_f.max(finite_or_zero(data.value())),
+                _ if data.is_pressed() => buttons |= gilrs_button_mask(btn),
+                _ => {}
+            }
             continue;
-        };
-        match btn {
-            Button::LeftTrigger2 => lt_f = lt_f.max(finite_or_zero(data.value())),
-            Button::RightTrigger2 => rt_f = rt_f.max(finite_or_zero(data.value())),
-            _ if data.is_pressed() => buttons |= gilrs_button_mask(btn),
-            _ => {}
+        }
+        #[cfg(target_os = "linux")]
+        if data.is_pressed() {
+            let (kind, ev_code) = decode_linux_evdev_code(code.into_u32());
+            if kind == 1
+                && let Some(fb) = fallback_linux_evdev_button(ev_code)
+            {
+                match fb {
+                    FallbackEvdevBtn::Mask(mask) => buttons |= mask,
+                    FallbackEvdevBtn::LeftTrigger => lt_f = 1.0,
+                    FallbackEvdevBtn::RightTrigger => rt_f = 1.0,
+                }
+            }
         }
     }
 
@@ -572,21 +772,67 @@ fn read_gamepad_state(gamepad: &Gamepad<'_>) -> GamepadState {
         buttons |= BTN_DPAD_RIGHT;
     }
 
+    #[cfg(target_os = "linux")]
+    let mut unmapped_has_rx_ry = false;
+    #[cfg(target_os = "linux")]
+    for (code, _) in gamepad.state().axes() {
+        if gamepad.axis_or_btn_name(code).is_none() {
+            let (kind, ev_code) = decode_linux_evdev_code(code.into_u32());
+            if kind == 3 && matches!(ev_code, 3 | 4) {
+                unmapped_has_rx_ry = true;
+                break;
+            }
+        }
+    }
+
     for (code, data) in gamepad.state().axes() {
-        let Some(AxisOrBtn::Axis(axis)) = gamepad.axis_or_btn_name(code) else {
-            continue;
-        };
         let v = finite_or_zero(data.value());
-        match axis {
-            Axis::LeftStickX => lx_f = v,
-            Axis::LeftStickY => ly_f = v,
-            Axis::RightStickX => rx_f = v,
-            Axis::RightStickY => ry_f = v,
-            Axis::LeftZ => lt_f = lt_f.max(axis_trigger_to_unit(data.value())),
-            Axis::RightZ => rt_f = rt_f.max(axis_trigger_to_unit(data.value())),
-            Axis::DPadX => dpad_x = v,
-            Axis::DPadY => dpad_y = v,
-            _ => {}
+        if let Some(AxisOrBtn::Axis(axis)) = gamepad.axis_or_btn_name(code) {
+            match axis {
+                Axis::LeftStickX => lx_f = v,
+                Axis::LeftStickY => ly_f = v,
+                Axis::RightStickX => rx_f = v,
+                Axis::RightStickY => ry_f = v,
+                Axis::LeftZ => lt_f = lt_f.max(axis_trigger_to_unit(data.value())),
+                Axis::RightZ => rt_f = rt_f.max(axis_trigger_to_unit(data.value())),
+                Axis::DPadX => dpad_x = v,
+                Axis::DPadY => dpad_y = v,
+                _ => {}
+            }
+            continue;
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let (kind, ev_code) = decode_linux_evdev_code(code.into_u32());
+            if kind == 3 {
+                // Linux evdev ABS_Y / ABS_RY / ABS_RZ / ABS_HAT0Y are down-positive; negate to match
+                // padwarp's XInput up-positive convention.
+                match ev_code {
+                    0 => lx_f = v,  // ABS_X
+                    1 => ly_f = -v, // ABS_Y
+                    2 => {
+                        // ABS_Z: right stick X on 4-axis generic pads, or LT on 6-axis pads
+                        if unmapped_has_rx_ry {
+                            lt_f = lt_f.max(axis_trigger_to_unit(data.value()));
+                        } else {
+                            rx_f = v;
+                        }
+                    }
+                    3 => rx_f = v,  // ABS_RX
+                    4 => ry_f = -v, // ABS_RY
+                    5 => {
+                        // ABS_RZ: right stick Y on 4-axis generic pads, or RT on 6-axis pads
+                        if unmapped_has_rx_ry {
+                            rt_f = rt_f.max(axis_trigger_to_unit(data.value()));
+                        } else {
+                            ry_f = -v;
+                        }
+                    }
+                    16 => dpad_x = v,  // ABS_HAT0X
+                    17 => dpad_y = -v, // ABS_HAT0Y
+                    _ => {}
+                }
+            }
         }
     }
 
@@ -705,20 +951,54 @@ fn is_discrete_event(event: &EventType) -> bool {
     )
 }
 
+#[cfg(target_os = "linux")]
+fn check_linux_input_permissions() {
+    let Ok(entries) = std::fs::read_dir("/dev/input") else {
+        return;
+    };
+    let mut found_event_nodes = 0usize;
+    let mut readable = 0usize;
+    let mut permission_denied = 0usize;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !name_str.starts_with("event") {
+            continue;
+        }
+        found_event_nodes += 1;
+        match std::fs::File::open(entry.path()) {
+            Ok(_) => readable += 1,
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => permission_denied += 1,
+            Err(_) => {}
+        }
+    }
+    if found_event_nodes > 0 && readable == 0 && permission_denied > 0 {
+        log_info(
+            "[WARN] Cannot read /dev/input/event* (permission denied). Add your user to the 'input' group: sudo usermod -aG input $USER (then log out and back in).",
+        );
+    }
+}
+
 fn log_waiting_hint() {
     #[cfg(target_os = "windows")]
     log_info(
         "[CLIENT] No controllers detected yet. Waiting for XInput or DirectInput USB/Bluetooth gamepads...",
     );
     #[cfg(target_os = "linux")]
-    log_info(
-        "[CLIENT] No controllers plugged in yet. Waiting for USB/Bluetooth gamepads... (Tip: ensure read access to /dev/input/event*)",
-    );
+    {
+        check_linux_input_permissions();
+        log_info(
+            "[CLIENT] No controllers plugged in yet. Waiting for USB/Bluetooth gamepads... (Tip: ensure read access to /dev/input/event*)",
+        );
+    }
     #[cfg(not(any(target_os = "windows", target_os = "linux")))]
     log_info("[CLIENT] No controllers plugged in yet. Waiting for USB/Bluetooth gamepads...");
 }
 
 struct HeartbeatState {
+    started_at: Instant,
     last_server_ack: Option<Instant>,
     ever_connected: bool,
     server_unreachable_warned: bool,
@@ -728,6 +1008,7 @@ struct HeartbeatState {
 impl HeartbeatState {
     fn new() -> Self {
         Self {
+            started_at: Instant::now(),
             last_server_ack: None,
             ever_connected: false,
             server_unreachable_warned: false,
@@ -735,12 +1016,17 @@ impl HeartbeatState {
         }
     }
 
-    fn mark_connected(&mut self, server_addr: SocketAddr, now: Instant) {
+    fn mark_connected(&mut self, server_addr: SocketAddr, hostname: Option<&str>, now: Instant) {
         self.last_server_ack = Some(now);
         if !self.ever_connected || self.server_unreachable_warned {
             self.ever_connected = true;
             self.server_unreachable_warned = false;
-            log_info(&format!("[CLIENT] Connected to server {server_addr}"));
+            match hostname {
+                Some(name) => log_info(&format!(
+                    "[CLIENT] Connected to server \"{name}\" ({server_addr})"
+                )),
+                None => log_info(&format!("[CLIENT] Connected to server {server_addr}")),
+            }
         }
     }
 
@@ -751,11 +1037,21 @@ impl HeartbeatState {
         first_stream_at: Option<Instant>,
         now: Instant,
     ) {
-        if tracked_empty || self.server_unreachable_warned {
+        if self.server_unreachable_warned {
             return;
         }
-        let Some(ref_time) = self.last_server_ack.or(first_stream_at) else {
-            return;
+        let ref_time = if tracked_empty {
+            // Even before any controller is plugged in, warn if the initial startup probe
+            // got no response so firewall/IP problems are caught immediately.
+            if self.ever_connected {
+                return;
+            }
+            self.started_at
+        } else {
+            let Some(t) = self.last_server_ack.or(first_stream_at) else {
+                return;
+            };
+            t
         };
         if now.duration_since(ref_time) < SERVER_UNREACHABLE_TIMEOUT {
             return;
@@ -769,9 +1065,10 @@ impl HeartbeatState {
 
     fn reset_if_idle(&mut self, session: &mut ClientSession<'_>) {
         if session.tracked.is_empty() {
-            self.last_server_ack = None;
             session.first_stream_at = None;
-            self.server_unreachable_warned = false;
+            if self.ever_connected {
+                self.server_unreachable_warned = false;
+            }
         }
     }
 }
@@ -827,14 +1124,18 @@ fn drain_server_packets(
         let Some(pkt) = rx_buf.get(..len) else {
             continue;
         };
+        session.rx_packets = session.rx_packets.saturating_add(1);
         match Packet::decode_checked(pkt) {
-            Ok(Packet::Ack) => heartbeat.mark_connected(server_addr, Instant::now()),
+            Ok(Packet::Offer { hostname }) => {
+                heartbeat.mark_connected(server_addr, Some(&hostname), Instant::now());
+            }
+            Ok(Packet::Ack) => heartbeat.mark_connected(server_addr, None, Instant::now()),
             Ok(Packet::Rumble {
                 controller_id,
                 rumble,
             }) => {
                 let now = Instant::now();
-                heartbeat.mark_connected(server_addr, now);
+                heartbeat.mark_connected(server_addr, None, now);
                 handle_rumble_packet(session, controller_id, rumble, now, &mut on_rumble);
             }
             Err(DecodeError::VersionMismatch { found }) => {
@@ -881,10 +1182,18 @@ fn register_dinput_devices(
         if reading.touchpad_click {
             initial_state.buttons |= BTN_TOUCHPAD;
         }
+        let (vid, pid) = added.vid_pid;
         let detail = match added.profile {
-            Some(ref p) => format!("rumble: no, profile: \"{p}\""),
-            None => "rumble: no, profile: generic".to_string(),
+            Some(ref p) => format!(
+                "vid:pid={vid:04x}:{pid:04x}, axes={}, povs={}, rumble: no, profile: \"{p}\"",
+                added.axis_count, added.pov_count
+            ),
+            None => format!(
+                "vid:pid={vid:04x}:{pid:04x}, axes={}, povs={}, rumble: no, profile: generic, guid={}",
+                added.axis_count, added.pov_count, added.sdl_guid
+            ),
         };
+        let is_generic = added.profile.is_none();
         session.register_pad(
             LocalPadKey::DirectInput(added.guid),
             PadMeta {
@@ -898,6 +1207,11 @@ fn register_dinput_devices(
             mode,
             reading.imu,
         );
+        if is_generic {
+            log_info(
+                "[INFO] Using generic PS2-style fallback mapping. If buttons are swapped, run `padwarp --inspect` and add an SDL mapping to gamecontrollerdb.txt next to padwarp.",
+            );
+        }
     }
 }
 
@@ -931,8 +1245,10 @@ fn send_or_register_xinput_pad(
         session.socket,
         pad,
         &mut session.last_seq_by_net_id,
+        &mut session.tx_packets,
         &mut session.tx_monitor,
         session.verbose,
+        session.deadzone,
         mode,
         state,
         ImuState::default(),
@@ -1044,8 +1360,10 @@ fn poll_dinput_devices(
                     session.socket,
                     pad,
                     &mut session.last_seq_by_net_id,
+                    &mut session.tx_packets,
                     &mut session.tx_monitor,
                     session.verbose,
+                    session.deadzone,
                     mode,
                     new_state,
                     reading.imu,
@@ -1092,12 +1410,15 @@ fn sleep_until_next_tick(next_tick: &mut Instant, session: &ClientSession<'_>) {
 }
 
 #[cfg(target_os = "windows")]
+#[allow(clippy::too_many_arguments)]
 fn run_client_windows(
     server_addr: SocketAddr,
     socket: &UdpSocket,
     running: &Arc<AtomicBool>,
     verbose: &Arc<AtomicBool>,
     ds4_mode: &Arc<AtomicBool>,
+    status_requested: &Arc<AtomicBool>,
+    deadzone: u8,
 ) {
     let mut xinput = crate::xinput::XInputManager::new();
     let mut dinput = match crate::dinput::DirectInputManager::new() {
@@ -1111,7 +1432,7 @@ fn run_client_windows(
     };
     let mut imu_mgr = crate::imu::ImuManager::new();
 
-    let mut session = ClientSession::new(socket, verbose);
+    let mut session = ClientSession::new(socket, verbose, deadzone);
     let mut heartbeat = HeartbeatState::new();
     let mut rx_buf = [0u8; 64];
     let mut disconnected_buf: Vec<LocalPadKey> = Vec::with_capacity(4);
@@ -1151,6 +1472,15 @@ fn run_client_windows(
                 imu_mgr.clear();
             }
             prev_mode = current_mode;
+        }
+        if status_requested.swap(false, Ordering::Relaxed) {
+            session.log_status(
+                server_addr,
+                &heartbeat,
+                current_mode,
+                imu_mgr.active_count(),
+                Instant::now(),
+            );
         }
         sleep_until_next_tick(&mut next_tick, &session);
 
@@ -1217,14 +1547,47 @@ fn run_client_windows(
     }
 }
 
-/// Reports rumble support as a short, log-friendly label.
+/// Formats a concise detail string for a gilrs gamepad (VID:PID, rumble, mapping source).
 #[cfg(not(target_os = "windows"))]
-fn rumble_detail(gamepad: &Gamepad<'_>) -> &'static str {
-    if gamepad.is_ff_supported() {
+fn gilrs_pad_detail(gamepad: &Gamepad<'_>) -> (String, bool) {
+    let rumble = if gamepad.is_ff_supported() {
         "rumble: yes"
     } else {
         "rumble: no"
+    };
+    let vp = match gamepad.vendor_id().zip(gamepad.product_id()) {
+        Some((v, p)) => format!("vid:pid={v:04x}:{p:04x}, "),
+        None => String::new(),
+    };
+    let (map_label, is_unmapped) = match gamepad.mapping_source() {
+        MappingSource::SdlMappings => ("mapping: SDL", false),
+        MappingSource::Driver => ("mapping: driver", false),
+        MappingSource::None => ("mapping: generic-fallback", true),
+    };
+    if is_unmapped {
+        let uuid = format_uuid_hex(gamepad.uuid());
+        (format!("{vp}{rumble}, {map_label}, guid={uuid}"), true)
+    } else {
+        (format!("{vp}{rumble}, {map_label}"), false)
     }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn build_gilrs() -> Result<Gilrs, Box<dyn std::error::Error>> {
+    // Disable gilrs's default deadzone and jitter filters so raw analog inputs reach the host PC
+    // untouched; we keep only `axis_dpad_to_button`.
+    let mut builder = GilrsBuilder::new()
+        .with_default_filters(false)
+        .set_update_state(false);
+    if let Some((path_label, contents)) = load_local_gamecontrollerdb() {
+        log_info(&format!(
+            "[MAPPINGS] Loaded custom SDL controller mappings from {path_label}"
+        ));
+        builder = builder.add_mappings(&contents);
+    }
+    Ok(builder
+        .build()
+        .map_err(|e| format!("Failed to initialize gamepad input (gilrs): {e}"))?)
 }
 
 /// Registers a gilrs gamepad with the session (no-op if it is already tracked).
@@ -1261,19 +1624,25 @@ fn register_gilrs_pad(
     if reading.touchpad_click {
         state.buttons |= BTN_TOUCHPAD;
     }
+    let (detail, is_unmapped) = gilrs_pad_detail(&gamepad);
     session.register_pad(
         key,
         PadMeta {
             name: gamepad.name().to_string(),
             backend_tag: XINPUT_TAG,
             vid_pid,
-            detail: rumble_detail(&gamepad),
+            detail: &detail,
             verb,
         },
         state,
         mode,
         reading.imu,
     );
+    if is_unmapped {
+        log_info(
+            "[INFO] Controller has no SDL mapping; using generic evdev fallback. If buttons are swapped, run `padwarp --inspect` and add an SDL mapping to gamecontrollerdb.txt next to padwarp.",
+        );
+    }
 }
 
 /// Dispatches one gilrs event. Discrete button/D-pad transitions are sent immediately so
@@ -1319,8 +1688,10 @@ fn handle_gilrs_event(
                 session.socket,
                 pad,
                 &mut session.last_seq_by_net_id,
+                &mut session.tx_packets,
                 &mut session.tx_monitor,
                 session.verbose,
+                session.deadzone,
                 mode,
                 new_state,
                 reading.imu,
@@ -1401,8 +1772,10 @@ fn flush_gilrs_pads(
             session.socket,
             pad,
             &mut session.last_seq_by_net_id,
+            &mut session.tx_packets,
             &mut session.tx_monitor,
             session.verbose,
+            session.deadzone,
             mode,
             new_state,
             reading.imu,
@@ -1412,23 +1785,20 @@ fn flush_gilrs_pads(
 }
 
 #[cfg(not(target_os = "windows"))]
+#[allow(clippy::too_many_arguments)]
 fn run_client_gilrs(
     server_addr: SocketAddr,
     socket: &UdpSocket,
     running: &Arc<AtomicBool>,
     verbose: &Arc<AtomicBool>,
     ds4_mode: &Arc<AtomicBool>,
+    status_requested: &Arc<AtomicBool>,
+    deadzone: u8,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    // Disable gilrs's default deadzone and jitter filters so raw analog inputs reach the host PC
-    // untouched; we keep only `axis_dpad_to_button`.
-    let mut gilrs = GilrsBuilder::new()
-        .with_default_filters(false)
-        .set_update_state(false)
-        .build()
-        .map_err(|e| format!("Failed to initialize gamepad input (gilrs): {e}"))?;
+    let mut gilrs = build_gilrs()?;
 
     let mut imu_mgr = crate::imu::ImuManager::new();
-    let mut session = ClientSession::new(socket, verbose);
+    let mut session = ClientSession::new(socket, verbose, deadzone);
     let mut heartbeat = HeartbeatState::new();
     let mut rx_buf = [0u8; 64];
     let mut prev_mode = EmulationMode::from_ds4_flag(ds4_mode.load(Ordering::Relaxed));
@@ -1460,6 +1830,15 @@ fn run_client_gilrs(
                 imu_mgr.clear();
             }
             prev_mode = current_mode;
+        }
+        if status_requested.swap(false, Ordering::Relaxed) {
+            session.log_status(
+                server_addr,
+                &heartbeat,
+                current_mode,
+                imu_mgr.active_count(),
+                Instant::now(),
+            );
         }
 
         // Block briefly waiting for the first input event (wakes instantly on event arrival via
@@ -1562,6 +1941,8 @@ pub fn run_client(
     running: Arc<AtomicBool>,
     verbose: Arc<AtomicBool>,
     ds4_mode: Arc<AtomicBool>,
+    status_requested: Arc<AtomicBool>,
+    deadzone: u8,
 ) -> Result<(), Box<dyn std::error::Error>> {
     if !server_addr.is_ipv4() {
         return Err(format!(
@@ -1576,20 +1957,245 @@ pub fn run_client(
         .map_err(|e| format!("Failed to connect UDP socket to {server_addr}: {e}"))?;
     socket.set_nonblocking(true)?;
 
+    // Send an immediate reachability probe so `--host` / manual IP verifies the server
+    // right away even if no controllers are plugged in yet.
+    let _ = socket.send(&Packet::encode_discover());
+
     let initial_mode = EmulationMode::from_ds4_flag(ds4_mode.load(Ordering::Relaxed));
+    let dz_note = if deadzone > 0 {
+        format!(", deadzone: {deadzone}%")
+    } else {
+        String::new()
+    };
     log_info(&format!(
-        "[CLIENT] Streaming gamepads to {server_addr} (mode: {})",
+        "[CLIENT] Streaming gamepads to {server_addr} (mode: {}{dz_note})",
         initial_mode.label()
     ));
-    log_info("[CLIENT] Keys: [M] toggle Xbox 360 / DualShock 4 | [V] toggle verbose logs | [Q] quit");
+    log_info(
+        "[CLIENT] Keys: [I] status | [M] toggle Xbox 360 / DualShock 4 | [V] toggle verbose logs | [Q] quit",
+    );
 
     #[cfg(target_os = "windows")]
-    run_client_windows(server_addr, &socket, &running, &verbose, &ds4_mode);
+    run_client_windows(
+        server_addr,
+        &socket,
+        &running,
+        &verbose,
+        &ds4_mode,
+        &status_requested,
+        deadzone,
+    );
 
     #[cfg(not(target_os = "windows"))]
-    run_client_gilrs(server_addr, &socket, &running, &verbose, &ds4_mode)?;
+    run_client_gilrs(
+        server_addr,
+        &socket,
+        &running,
+        &verbose,
+        &ds4_mode,
+        &status_requested,
+        deadzone,
+    )?;
 
     log_info("[CLIENT] Stopped.");
+    Ok(())
+}
+
+/// Returns `true` when `next` differs meaningfully from `prev` for `--inspect` output,
+/// suppressing tiny resting stick jitter (< 5% of full range) so button presses stay readable.
+fn inspect_state_changed(prev: GamepadState, next: GamepadState) -> bool {
+    const STICK_DEADBAND: i32 = 1600;
+    const TRIGGER_DEADBAND: i32 = 8;
+    prev.buttons != next.buttons
+        || (i32::from(prev.lt) - i32::from(next.lt)).abs() >= TRIGGER_DEADBAND
+        || (i32::from(prev.rt) - i32::from(next.rt)).abs() >= TRIGGER_DEADBAND
+        || (i32::from(prev.lx) - i32::from(next.lx)).abs() >= STICK_DEADBAND
+        || (i32::from(prev.ly) - i32::from(next.ly)).abs() >= STICK_DEADBAND
+        || (i32::from(prev.rx) - i32::from(next.rx)).abs() >= STICK_DEADBAND
+        || (i32::from(prev.ry) - i32::from(next.ry)).abs() >= STICK_DEADBAND
+}
+
+fn log_inspect_state(label: &str, state: GamepadState, raw_note: Option<&str>) {
+    let btns = format_buttons(state.buttons);
+    match raw_note {
+        Some(raw) => log_info(&format!(
+            "[INSPECT] {label} | btn={btns} lt={} rt={} L=({},{}) R=({},{}) | {raw}",
+            state.lt, state.rt, state.lx, state.ly, state.rx, state.ry
+        )),
+        None => log_info(&format!(
+            "[INSPECT] {label} | btn={btns} lt={} rt={} L=({},{}) R=({},{})",
+            state.lt, state.rt, state.lx, state.ly, state.rx, state.ry
+        )),
+    }
+}
+
+/// Runs a local-only controller inspector (no server/network needed) to verify button
+/// mappings, axes, VID:PID, and SDL GUIDs on generic controllers before streaming.
+pub fn inspect_controllers(
+    running: Arc<AtomicBool>,
+    deadzone: u8,
+) -> Result<(), Box<dyn std::error::Error>> {
+    log_info(&format!(
+        "[INSPECT] Local controller inspector (deadzone: {deadzone}%). Press buttons/move sticks to test. Press [Q] or Ctrl+C to quit."
+    ));
+
+    #[cfg(target_os = "windows")]
+    {
+        let mut xinput = crate::xinput::XInputManager::new();
+        let mut dinput = match crate::dinput::DirectInputManager::new() {
+            Ok(mgr) => Some(mgr),
+            Err(e) => {
+                log_info(&format!(
+                    "[WARN] DirectInput8 unavailable ({e}); inspecting XInput only."
+                ));
+                None
+            }
+        };
+        let mut xinput_states: HashMap<u8, GamepadState> = HashMap::new();
+        let mut di_devices: HashMap<crate::dinput::RawGuid, (String, GamepadState)> =
+            HashMap::new();
+        let mut last_enum = Instant::now()
+            .checked_sub(DINPUT_ENUM_INTERVAL)
+            .unwrap_or_else(Instant::now);
+        let mut announced_empty = false;
+        let mut first_xinput_poll = true;
+
+        while running.load(Ordering::Relaxed) {
+            let now = Instant::now();
+            if let Some(ref mut di) = dinput
+                && now.duration_since(last_enum) >= DINPUT_ENUM_INTERVAL
+            {
+                let diff = di.enumerate();
+                for removed in diff.removed {
+                    if let Some((name, _)) = di_devices.remove(&removed) {
+                        log_info(&format!("[-] [DirectInput] disconnected: \"{name}\""));
+                    }
+                }
+                for added in diff.added {
+                    let (vid, pid) = added.vid_pid;
+                    let prof = added.profile.as_deref().unwrap_or("generic");
+                    log_info(&format!(
+                        "[+] [DirectInput] \"{}\" (vid:pid={vid:04x}:{pid:04x}, guid={}, axes={}, povs={}, profile={prof})",
+                        added.name, added.sdl_guid, added.axis_count, added.pov_count
+                    ));
+                    di_devices.insert(added.guid, (added.name, GamepadState::default()));
+                }
+                last_enum = now;
+            }
+
+            for (idx, outcome) in xinput
+                .poll_slots(now, first_xinput_poll)
+                .into_iter()
+                .enumerate()
+            {
+                let slot = idx as u8;
+                match outcome {
+                    crate::xinput::SlotPoll::Connected(raw) => {
+                        let st = apply_stick_deadzone(raw, deadzone);
+                        let is_new = !xinput_states.contains_key(&slot);
+                        let prev = xinput_states.get(&slot).copied().unwrap_or_default();
+                        if is_new {
+                            log_info(&format!(
+                                "[+] [XInput] Xbox Controller #{} (rumble: yes)",
+                                slot + 1
+                            ));
+                        }
+                        if is_new || inspect_state_changed(prev, st) {
+                            xinput_states.insert(slot, st);
+                            log_inspect_state(&format!("XInput#{}", slot + 1), st, None);
+                        }
+                    }
+                    crate::xinput::SlotPoll::Disconnected => {
+                        if xinput_states.remove(&slot).is_some() {
+                            log_info(&format!("[-] [XInput] Xbox Controller #{} disconnected", slot + 1));
+                        }
+                    }
+                    crate::xinput::SlotPoll::Skipped => {}
+                }
+            }
+            first_xinput_poll = false;
+
+            if let Some(ref mut di) = dinput {
+                let guids: Vec<_> = di_devices.keys().copied().collect();
+                for guid in guids {
+                    match di.poll_device_inspect(guid) {
+                        crate::dinput::PollInspectOutcome::State(raw, raw_str) => {
+                            let st = apply_stick_deadzone(raw, deadzone);
+                            if let Some((name, prev)) = di_devices.get_mut(&guid)
+                                && inspect_state_changed(*prev, st)
+                            {
+                                *prev = st;
+                                log_inspect_state(name, st, Some(&raw_str));
+                            }
+                        }
+                        crate::dinput::PollInspectOutcome::Disconnected => {
+                            if let Some((name, _)) = di_devices.remove(&guid) {
+                                log_info(&format!("[-] [DirectInput] disconnected: \"{name}\""));
+                            }
+                        }
+                        crate::dinput::PollInspectOutcome::TransientSkip => {}
+                    }
+                }
+            }
+
+            if !announced_empty && xinput_states.is_empty() && di_devices.is_empty() {
+                announced_empty = true;
+                log_waiting_hint();
+            }
+
+            thread::sleep(Duration::from_millis(8));
+        }
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        let mut gilrs = build_gilrs()?;
+        let mut states: HashMap<GamepadId, GamepadState> = HashMap::new();
+
+        let initial: Vec<GamepadId> = gilrs.gamepads().map(|(gid, _)| gid).collect();
+        for gid in initial {
+            let gp = gilrs.gamepad(gid);
+            let (detail, _) = gilrs_pad_detail(&gp);
+            let st = apply_stick_deadzone(read_gamepad_state(&gp), deadzone);
+            log_info(&format!("[+] \"{}\" ({detail})", gp.name()));
+            states.insert(gid, st);
+        }
+        if states.is_empty() {
+            log_waiting_hint();
+        }
+
+        while running.load(Ordering::Relaxed) {
+            if let Some(ev) = next_event_filtered(&mut gilrs, Some(Duration::from_millis(10))) {
+                match ev.event {
+                    EventType::Connected => {
+                        let gp = gilrs.gamepad(ev.id);
+                        let (detail, _) = gilrs_pad_detail(&gp);
+                        log_info(&format!("[+] connected: \"{}\" ({detail})", gp.name()));
+                        states.insert(
+                            ev.id,
+                            apply_stick_deadzone(read_gamepad_state(&gp), deadzone),
+                        );
+                    }
+                    EventType::Disconnected => {
+                        let name = gilrs.gamepad(ev.id).name().to_string();
+                        states.remove(&ev.id);
+                        log_info(&format!("[-] disconnected: \"{name}\""));
+                    }
+                    _ => {
+                        let gp = gilrs.gamepad(ev.id);
+                        let st = apply_stick_deadzone(read_gamepad_state(&gp), deadzone);
+                        let prev = states.get(&ev.id).copied().unwrap_or_default();
+                        if inspect_state_changed(prev, st) {
+                            states.insert(ev.id, st);
+                            log_inspect_state(gp.name(), st, None);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    log_info("[INSPECT] Stopped.");
     Ok(())
 }
 
@@ -1719,5 +2325,54 @@ mod tests {
             0.5,
             dummy
         )));
+    }
+
+    #[test]
+    fn fallback_linux_evdev_maps_gamepad_and_generic_joystick_buttons() {
+        assert_eq!(decode_linux_evdev_code((1 << 16) | 0x122), (1, 0x122));
+        assert_eq!(
+            fallback_linux_evdev_button(0x130),
+            Some(FallbackEvdevBtn::Mask(BTN_A))
+        );
+        assert_eq!(
+            fallback_linux_evdev_button(0x120),
+            Some(FallbackEvdevBtn::Mask(BTN_Y))
+        );
+        assert_eq!(
+            fallback_linux_evdev_button(0x122),
+            Some(FallbackEvdevBtn::Mask(BTN_A))
+        );
+        assert_eq!(
+            fallback_linux_evdev_button(0x126),
+            Some(FallbackEvdevBtn::LeftTrigger)
+        );
+        assert_eq!(
+            fallback_linux_evdev_button(0x127),
+            Some(FallbackEvdevBtn::RightTrigger)
+        );
+        assert_eq!(fallback_linux_evdev_button(0x001), None);
+    }
+
+    #[test]
+    fn inspect_state_changed_filters_small_stick_jitter_but_keeps_buttons() {
+        let base = GamepadState::default();
+        let tiny_jitter = GamepadState {
+            lx: 400,
+            ly: -400,
+            ..Default::default()
+        };
+        assert!(!inspect_state_changed(base, tiny_jitter));
+
+        let real_move = GamepadState {
+            lx: 4000,
+            ..Default::default()
+        };
+        assert!(inspect_state_changed(base, real_move));
+
+        let btn = GamepadState {
+            buttons: BTN_A,
+            ..Default::default()
+        };
+        assert!(inspect_state_changed(base, btn));
     }
 }

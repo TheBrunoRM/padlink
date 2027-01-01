@@ -820,6 +820,44 @@ pub fn map_generic_fallback(raw: &DiRawState, caps: &DiAxisCaps) -> GamepadState
     }
 }
 
+/// Formats raw DirectInput buttons, POV hat, and present normalized axes into a compact
+/// string for `--inspect` diagnostics (e.g. `"btns=[b2,b4] pov0=0 axes=[a0=0,a1=0]"`).
+pub fn format_raw_di_state(raw: &DiRawState, caps: &DiAxisCaps) -> String {
+    use std::fmt::Write;
+    let mut out = String::from("raw btns=[");
+    let mut first_btn = true;
+    for (idx, &v) in raw.buttons.iter().enumerate() {
+        if (v & 0x80) != 0 {
+            if !first_btn {
+                out.push(',');
+            }
+            first_btn = false;
+            let _ = write!(out, "b{idx}");
+        }
+    }
+    out.push(']');
+    if let Some(&pov0) = raw.povs.first()
+        && (pov0 & 0xFFFF) != 0xFFFF
+        && pov0 < 36000
+    {
+        let _ = write!(out, " pov0={pov0}");
+    }
+    let slots_buf = caps.sdl_axis_slots();
+    let slots = slots_buf.as_slice();
+    if !slots.is_empty() {
+        out.push_str(" axes=[");
+        for (a_idx, &slot) in slots.iter().enumerate() {
+            if a_idx > 0 {
+                out.push(',');
+            }
+            let val = normalize_axis_signed(raw.axes[slot], caps.ranges[slot]);
+            let _ = write!(out, "a{a_idx}={val}");
+        }
+        out.push(']');
+    }
+    out
+}
+
 /// Embedded Windows DirectInput SDL2 controller mappings for popular non-XInput gamepads.
 const BUILTIN_SDL_MAPPINGS: &[&str] = &[
     // Sony DualShock 4 v1
@@ -1327,11 +1365,14 @@ mod win {
         }
     }
 
+    const MAX_CONSECUTIVE_TRANSIENT_ERRORS: u32 = 200;
+
     struct DiDevice {
         device: IDirectInputDevice8W,
         caps: DiAxisCaps,
         pov_count: usize,
         mapping: Option<MappingRef>,
+        consecutive_errors: u32,
     }
 
     impl Drop for DiDevice {
@@ -1343,6 +1384,9 @@ mod win {
     pub struct DiAddedDevice {
         pub guid: RawGuid,
         pub vid_pid: (u16, u16),
+        pub sdl_guid: String,
+        pub axis_count: usize,
+        pub pov_count: usize,
         pub name: String,
         pub profile: Option<String>,
     }
@@ -1354,6 +1398,12 @@ mod win {
 
     pub enum PollOutcome {
         State(GamepadState),
+        TransientSkip,
+        Disconnected,
+    }
+
+    pub enum PollInspectOutcome {
+        State(GamepadState, String),
         TransientSkip,
         Disconnected,
     }
@@ -1424,8 +1474,19 @@ mod win {
             }
 
             let di = unsafe { IDirectInput8W::from_raw(raw_di) };
-            let custom_cfg = std::env::var("SDL_GAMECONTROLLERCONFIG").ok();
-            let mappings = MappingDb::from_builtin_and_custom(custom_cfg.as_deref());
+            let mut combined_cfg = String::new();
+            if let Some((path_label, contents)) = crate::client::load_local_gamecontrollerdb() {
+                crate::log::log_info(&format!(
+                    "[MAPPINGS] Loaded custom SDL controller mappings from {path_label}"
+                ));
+                combined_cfg.push_str(&contents);
+                combined_cfg.push('\n');
+            }
+            if let Ok(env_cfg) = std::env::var("SDL_GAMECONTROLLERCONFIG") {
+                combined_cfg.push_str(&env_cfg);
+            }
+            let extra = (!combined_cfg.trim().is_empty()).then_some(combined_cfg.as_str());
+            let mappings = MappingDb::from_builtin_and_custom(extra);
 
             Ok(Self {
                 di,
@@ -1491,6 +1552,7 @@ mod win {
                 caps,
                 pov_count,
                 mapping,
+                consecutive_errors: 0,
             })
         }
 
@@ -1535,10 +1597,15 @@ mod win {
                         .mapping
                         .and_then(|mref| self.mappings.get(mref))
                         .map(|m| m.name.clone());
+                    let axis_count = dev.caps.present.iter().filter(|&&p| p).count();
+                    let pov_count = dev.pov_count;
                     self.devices.insert(info.instance_guid, dev);
                     added.push(DiAddedDevice {
                         guid: info.instance_guid,
                         vid_pid: info.product_guid.vid_pid(),
+                        sdl_guid: info.product_guid.sdl_usb_hex(),
+                        axis_count,
+                        pov_count,
                         name: info.name,
                         profile,
                     });
@@ -1585,7 +1652,7 @@ mod win {
         }
 
         pub fn poll_device(&mut self, guid: RawGuid) -> PollOutcome {
-            let Some(dev) = self.devices.get(&guid) else {
+            let Some(dev) = self.devices.get_mut(&guid) else {
                 return PollOutcome::Disconnected;
             };
             let mut js = DIJOYSTATE {
@@ -1593,11 +1660,55 @@ mod win {
                 ..Default::default()
             };
             let outcome = match Self::read_di_state(&dev.device, &mut js) {
-                Ok(()) => PollOutcome::State(Self::map_di_state(&self.mappings, dev, &js)),
+                Ok(()) => {
+                    dev.consecutive_errors = 0;
+                    PollOutcome::State(Self::map_di_state(&self.mappings, dev, &js))
+                }
                 Err(e) if e.code() == HRESULT(DIERR_UNPLUGGED) => PollOutcome::Disconnected,
-                Err(_) => PollOutcome::TransientSkip,
+                Err(_) => {
+                    dev.consecutive_errors = dev.consecutive_errors.saturating_add(1);
+                    if dev.consecutive_errors >= MAX_CONSECUTIVE_TRANSIENT_ERRORS {
+                        PollOutcome::Disconnected
+                    } else {
+                        PollOutcome::TransientSkip
+                    }
+                }
             };
             if matches!(outcome, PollOutcome::Disconnected) {
+                self.devices.remove(&guid);
+            }
+            outcome
+        }
+
+        pub fn poll_device_inspect(&mut self, guid: RawGuid) -> PollInspectOutcome {
+            let Some(dev) = self.devices.get_mut(&guid) else {
+                return PollInspectOutcome::Disconnected;
+            };
+            let mut js = DIJOYSTATE {
+                rgdwPOV: [u32::MAX; 4],
+                ..Default::default()
+            };
+            let outcome = match Self::read_di_state(&dev.device, &mut js) {
+                Ok(()) => {
+                    dev.consecutive_errors = 0;
+                    let raw = joystate_to_raw(&js, dev.pov_count);
+                    let mapped = dev.mapping.and_then(|mref| self.mappings.get(mref)).map_or_else(
+                        || map_generic_fallback(&raw, &dev.caps),
+                        |mapping| mapping.apply(&raw, &dev.caps),
+                    );
+                    PollInspectOutcome::State(mapped, format_raw_di_state(&raw, &dev.caps))
+                }
+                Err(e) if e.code() == HRESULT(DIERR_UNPLUGGED) => PollInspectOutcome::Disconnected,
+                Err(_) => {
+                    dev.consecutive_errors = dev.consecutive_errors.saturating_add(1);
+                    if dev.consecutive_errors >= MAX_CONSECUTIVE_TRANSIENT_ERRORS {
+                        PollInspectOutcome::Disconnected
+                    } else {
+                        PollInspectOutcome::TransientSkip
+                    }
+                }
+            };
+            if matches!(outcome, PollInspectOutcome::Disconnected) {
                 self.devices.remove(&guid);
             }
             outcome
@@ -1613,7 +1724,7 @@ mod win {
 }
 
 #[cfg(target_os = "windows")]
-pub use win::{DirectInputManager, PollOutcome};
+pub use win::{DirectInputManager, PollInspectOutcome, PollOutcome};
 
 // ---------------------------------------------------------------------------
 // Cross-platform unit tests (run on both Linux and Windows)
@@ -1978,5 +2089,22 @@ mod tests {
             None
         );
         assert_eq!(ControllerMapping::resolve_axis(&raw, &caps, &[0], 5), None);
+    }
+
+    #[test]
+    fn format_raw_di_state_reports_buttons_pov_and_axes() {
+        let mut raw = DiRawState::default();
+        raw.buttons[2] = 0x80;
+        raw.buttons[7] = 0x80;
+        raw.povs[0] = 9000;
+        raw.axes[AXIS_X] = 16000;
+        raw.axes[AXIS_Y] = -16000;
+
+        let mut caps = DiAxisCaps::default();
+        caps.present[AXIS_X] = true;
+        caps.present[AXIS_Y] = true;
+
+        let s = format_raw_di_state(&raw, &caps);
+        assert_eq!(s, "raw btns=[b2,b7] pov0=9000 axes=[a0=16000,a1=-16000]");
     }
 }

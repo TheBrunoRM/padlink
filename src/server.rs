@@ -1,7 +1,7 @@
 use crate::log::{UdpTxMonitor, log_info, log_verbose, maybe_log_throttled};
 use crate::protocol::{
     DecodeError, EmulationMode, GamepadState, ImuState, PROTOCOL_VERSION, Packet, RumbleState,
-    is_newer_seq,
+    format_buttons, is_newer_seq,
 };
 use crate::virtual_pad::{PadError, VirtualPad, VirtualPadBus};
 use if_addrs::IfAddr;
@@ -347,6 +347,8 @@ struct Server {
     socket: UdpSocket,
     verbose: Arc<AtomicBool>,
     host_name: String,
+    bind_ip: Ipv4Addr,
+    bound_port: u16,
     offer_packet: Vec<u8>,
     pads: HashMap<PadKey, ActivePad>,
     failed_creates: HashMap<PadKey, Instant>,
@@ -355,6 +357,7 @@ struct Server {
     active_clients_buf: HashSet<SocketAddr>,
     expired_buf: Vec<PadKey>,
     bus_needs_reconnect: bool,
+    rx_packets: u64,
     tx_monitor: UdpTxMonitor,
     last_recv_warn: Option<Instant>,
     last_mismatch_warn: Option<Instant>,
@@ -362,6 +365,40 @@ struct Server {
 }
 
 impl Server {
+    fn log_status(&self, now: Instant) {
+        log_info(&format!(
+            "[STATUS] Server \"{}\" on UDP {}:{} | packets_rx={} | active_pads={}",
+            self.host_name,
+            self.bind_ip,
+            self.bound_port,
+            self.rx_packets,
+            self.pads.len()
+        ));
+        if self.pads.is_empty() {
+            log_info("  (no virtual pads connected yet)");
+            return;
+        }
+        let mut entries: Vec<_> = self.pads.iter().collect();
+        entries.sort_by_key(|&(&(addr, id), _)| (addr, id));
+        for (&(addr, id), active) in entries {
+            let age_ms = now.duration_since(active.last_seen).as_millis();
+            let (st, _) = active.applied_state.unwrap_or_default();
+            let btns = format_buttons(st.buttons);
+            let neut = if active.neutralized { " [NEUTRALIZED]" } else { "" };
+            log_info(&format!(
+                "  pad#{id} ({}) from {addr} | seen {age_ms}ms ago{neut} | btn={btns} lt={} rt={} L=({},{}) R=({},{}) rumble=({},{})",
+                active.mode.label(),
+                st.lt,
+                st.rt,
+                st.lx,
+                st.ly,
+                st.rx,
+                st.ry,
+                active.last_rumble.large,
+                active.last_rumble.small
+            ));
+        }
+    }
     fn ack(&mut self, src: SocketAddr, now: Instant) {
         maybe_send_ack(
             &self.socket,
@@ -373,6 +410,7 @@ impl Server {
     }
 
     fn handle_recv(&mut self, buf: &[u8], src: SocketAddr) {
+        self.rx_packets = self.rx_packets.saturating_add(1);
         match Packet::decode_checked(buf) {
             Ok(Packet::Discover) => self.handle_discover(src),
             Ok(Packet::State {
@@ -678,6 +716,7 @@ pub fn run_server(
     port: u16,
     running: Arc<AtomicBool>,
     verbose: Arc<AtomicBool>,
+    status_requested: Arc<AtomicBool>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let bus = VirtualPadBus::connect()?;
     let socket = bind_server_socket(bind_ip, port)?;
@@ -690,7 +729,7 @@ pub fn run_server(
         .unwrap_or_else(|| "padwarp-server".to_string());
 
     log_listen_banner(bind_ip, bound_port, &host_name);
-    log_info("[SERVER] Keys: [V] toggle verbose logs | [Q] quit");
+    log_info("[SERVER] Keys: [I] status | [V] toggle verbose logs | [Q] quit");
 
     let offer_packet = Packet::encode_offer(&host_name);
     let mut server = Server {
@@ -698,6 +737,8 @@ pub fn run_server(
         socket,
         verbose,
         host_name,
+        bind_ip,
+        bound_port,
         offer_packet,
         pads: HashMap::with_capacity(8),
         failed_creates: HashMap::with_capacity(4),
@@ -706,6 +747,7 @@ pub fn run_server(
         active_clients_buf: HashSet::with_capacity(8),
         expired_buf: Vec::with_capacity(4),
         bus_needs_reconnect: false,
+        rx_packets: 0,
         tx_monitor: UdpTxMonitor::default(),
         last_recv_warn: None,
         last_mismatch_warn: None,
@@ -717,6 +759,9 @@ pub fn run_server(
     let mut last_rumble_poll = Instant::now();
 
     while running.load(Ordering::Relaxed) {
+        if status_requested.swap(false, Ordering::Relaxed) {
+            server.log_status(Instant::now());
+        }
         match server.socket.recv_from(&mut buf) {
             Ok((len, src)) => server.handle_recv(buf.get(..len).unwrap_or(&[]), src),
             Err(e) => server.handle_recv_error(&e),

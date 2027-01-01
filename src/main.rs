@@ -60,14 +60,28 @@ struct Cli {
     verbose: bool,
 
     /// Emulate DualShock 4 controllers with gyroscope/accelerometer instead of Xbox 360 (can also toggle live with [M])
-    #[arg(long = "ds4", conflicts_with_all = ["server", "bind"])]
+    #[arg(long = "ds4", conflicts_with_all = ["server", "bind", "inspect"])]
     ds4: bool,
+
+    /// Optional radial stick deadzone percentage (0-30, default: 0) to tame drifting generic sticks
+    #[arg(
+        long = "deadzone",
+        default_value_t = 0,
+        value_parser = clap::value_parser!(u8).range(0..=30),
+        conflicts_with_all = ["server", "bind"]
+    )]
+    deadzone: u8,
+
+    /// Inspect local controllers without connecting to a server (shows VID:PID, GUID, profile & live inputs)
+    #[arg(long = "inspect", conflicts_with_all = ["server", "client", "host", "bind", "ds4"])]
+    inspect: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Mode {
     Server,
     Client,
+    Inspect,
 }
 
 struct RawModeGuard;
@@ -244,13 +258,16 @@ fn prompt_mode(mut emulation: EmulationMode) -> io::Result<Option<(Mode, Emulati
         "Client emulation mode: {}  (press [M] to toggle Xbox 360 / DualShock 4)",
         emulation.label()
     ));
-    log_info("Select mode: [S] Server (host PC)  |  [C] Client (controllers PC)  |  [M] Pad Mode  |  [Q] Quit");
+    log_info(
+        "Select mode: [S] Server (host PC)  |  [C] Client (controllers PC)  |  [I] Inspect Pads  |  [M] Pad Mode  |  [Q] Quit",
+    );
 
     let _guard = RawModeGuard::enter()?;
     loop {
         match wait_for_key()? {
             KeyCode::Char('s' | 'S') => return Ok(Some((Mode::Server, emulation))),
             KeyCode::Char('c' | 'C') => return Ok(Some((Mode::Client, emulation))),
+            KeyCode::Char('i' | 'I') => return Ok(Some((Mode::Inspect, emulation))),
             KeyCode::Char('m' | 'M') => {
                 emulation = emulation.toggle();
                 log_info(&format!("[MODE] Client emulation mode: {}", emulation.label()));
@@ -389,12 +406,19 @@ fn handle_listener_key(
     running: &AtomicBool,
     verbose: &AtomicBool,
     ds4_mode: Option<&AtomicBool>,
+    status_requested: Option<&AtomicBool>,
 ) -> bool {
     if is_ctrl_c(code, mods) {
         running.store(false, Ordering::Relaxed);
         return false;
     }
     match code {
+        KeyCode::Char('i' | 'I') => {
+            if let Some(flag) = status_requested {
+                flag.store(true, Ordering::Relaxed);
+            }
+            true
+        }
         KeyCode::Char('v' | 'V') => {
             let prev = verbose.fetch_xor(true, Ordering::Relaxed);
             let state_str = if prev { "OFF" } else { "ON" };
@@ -421,6 +445,7 @@ fn key_listener_loop(
     running: &AtomicBool,
     verbose: &AtomicBool,
     ds4_mode: Option<&AtomicBool>,
+    status_requested: Option<&AtomicBool>,
 ) {
     while running.load(Ordering::Relaxed) {
         let Ok(key) = read_single_key() else {
@@ -429,7 +454,7 @@ fn key_listener_loop(
         let Some((code, mods)) = key else {
             continue;
         };
-        if !handle_listener_key(code, mods, running, verbose, ds4_mode) {
+        if !handle_listener_key(code, mods, running, verbose, ds4_mode, status_requested) {
             break;
         }
     }
@@ -439,8 +464,16 @@ fn spawn_key_listener(
     running: Arc<AtomicBool>,
     verbose: Arc<AtomicBool>,
     ds4_mode: Option<Arc<AtomicBool>>,
+    status_requested: Option<Arc<AtomicBool>>,
 ) -> thread::JoinHandle<()> {
-    thread::spawn(move || key_listener_loop(&running, &verbose, ds4_mode.as_deref()))
+    thread::spawn(move || {
+        key_listener_loop(
+            &running,
+            &verbose,
+            ds4_mode.as_deref(),
+            status_requested.as_deref(),
+        );
+    })
 }
 
 /// Install Ctrl+C, SIGTERM, and Windows console [X] close handlers right before streaming
@@ -458,6 +491,7 @@ fn run_streaming(
     running: &Arc<AtomicBool>,
     verbose: &Arc<AtomicBool>,
     ds4_mode: Option<&Arc<AtomicBool>>,
+    status_requested: Option<&Arc<AtomicBool>>,
     run: impl FnOnce() -> Result<(), Box<dyn std::error::Error>>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     install_signal_handler(running);
@@ -469,6 +503,7 @@ fn run_streaming(
             Arc::clone(running),
             Arc::clone(verbose),
             ds4_mode.map(Arc::clone),
+            status_requested.map(Arc::clone),
         )
     });
     let res = run();
@@ -486,22 +521,29 @@ fn run_client_mode(
     running: &Arc<AtomicBool>,
     verbose: &Arc<AtomicBool>,
     ds4_mode: &Arc<AtomicBool>,
+    status_requested: &Arc<AtomicBool>,
+    deadzone: u8,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let Some(addr) = resolve_server(host, port)? else {
         return Ok(());
     };
-    run_streaming(running, verbose, Some(ds4_mode), || {
+    run_streaming(running, verbose, Some(ds4_mode), Some(status_requested), || {
         client::run_client(
             addr,
             Arc::clone(running),
             Arc::clone(verbose),
             Arc::clone(ds4_mode),
+            Arc::clone(status_requested),
+            deadzone,
         )
     })
 }
 
 fn resolve_mode(cli: &Cli) -> Option<(Mode, EmulationMode)> {
     let initial_emulation = EmulationMode::from_ds4_flag(cli.ds4);
+    if cli.inspect {
+        return Some((Mode::Inspect, EmulationMode::Xbox360));
+    }
     if cli.server || cli.bind.is_some() {
         return Some((Mode::Server, EmulationMode::Xbox360));
     }
@@ -528,7 +570,8 @@ fn main() {
     }));
 
     let cli = Cli::parse();
-    let interactive = !cli.server && !cli.client && cli.host.is_none() && cli.bind.is_none();
+    let interactive =
+        !cli.server && !cli.client && !cli.inspect && cli.host.is_none() && cli.bind.is_none();
     INTERACTIVE_SESSION.store(interactive, Ordering::Relaxed);
 
     let Some((mode, emulation)) = resolve_mode(&cli) else {
@@ -538,17 +581,30 @@ fn main() {
     let running = Arc::new(AtomicBool::new(true));
     let verbose = Arc::new(AtomicBool::new(cli.verbose));
     let ds4_mode = Arc::new(AtomicBool::new(emulation.is_ds4()));
+    let status_requested = Arc::new(AtomicBool::new(false));
 
     let result = match mode {
-        Mode::Server => run_streaming(&running, &verbose, None, || {
+        Mode::Server => run_streaming(&running, &verbose, None, Some(&status_requested), || {
             server::run_server(
                 cli.bind.unwrap_or(Ipv4Addr::UNSPECIFIED),
                 cli.port,
                 Arc::clone(&running),
                 Arc::clone(&verbose),
+                Arc::clone(&status_requested),
             )
         }),
-        Mode::Client => run_client_mode(cli.host, cli.port, &running, &verbose, &ds4_mode),
+        Mode::Client => run_client_mode(
+            cli.host,
+            cli.port,
+            &running,
+            &verbose,
+            &ds4_mode,
+            &status_requested,
+            cli.deadzone,
+        ),
+        Mode::Inspect => run_streaming(&running, &verbose, None, None, || {
+            client::inspect_controllers(Arc::clone(&running), cli.deadzone)
+        }),
     };
 
     if let Err(e) = result {
@@ -641,5 +697,20 @@ mod tests {
 
         assert!(Cli::try_parse_from(["padwarp", "--server", "--ds4"]).is_err());
         assert!(Cli::try_parse_from(["padwarp", "--bind", "127.0.0.1", "--ds4"]).is_err());
+    }
+
+    #[test]
+    fn cli_deadzone_and_inspect_flags_validate_bounds_and_conflicts() {
+        let cli_dz = Cli::try_parse_from(["padwarp", "--client", "--deadzone", "12"]).unwrap();
+        assert_eq!(cli_dz.deadzone, 12);
+        assert!(Cli::try_parse_from(["padwarp", "--client", "--deadzone", "31"]).is_err());
+        assert!(Cli::try_parse_from(["padwarp", "--server", "--deadzone", "10"]).is_err());
+
+        let cli_inspect = Cli::try_parse_from(["padwarp", "--inspect", "--deadzone", "5"]).unwrap();
+        assert!(cli_inspect.inspect);
+        assert_eq!(cli_inspect.deadzone, 5);
+        assert!(Cli::try_parse_from(["padwarp", "--inspect", "--server"]).is_err());
+        assert!(Cli::try_parse_from(["padwarp", "--inspect", "--client"]).is_err());
+        assert!(Cli::try_parse_from(["padwarp", "--inspect", "--ds4"]).is_err());
     }
 }
