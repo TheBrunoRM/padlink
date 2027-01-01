@@ -122,7 +122,11 @@ impl Packet {
 
     /// Zero-allocation 20-byte encoding for the hot input path.
     #[inline]
-    pub fn encode_state(controller_id: u8, seq: u16, state: GamepadState) -> [u8; STATE_PACKET_LEN] {
+    pub fn encode_state(
+        controller_id: u8,
+        seq: u16,
+        state: GamepadState,
+    ) -> [u8; STATE_PACKET_LEN] {
         let mut buf = [0u8; STATE_PACKET_LEN];
         buf[0..4].copy_from_slice(&MAGIC);
         buf[4] = MSG_STATE;
@@ -370,10 +374,25 @@ mod tests {
 
     #[test]
     fn rejects_invalid_packets() {
-        assert_eq!(Packet::decode_checked(b"NOPE\x01\x01"), Err(DecodeError::Invalid));
-        assert_eq!(Packet::decode_checked(b"PLNK\x01\x01"), Err(DecodeError::Invalid));
-        assert_eq!(Packet::decode_checked(b"PWRP\x03\x00"), Err(DecodeError::Invalid));
-        assert_eq!(Packet::decode_checked(b"PWRP\x05\x00"), Err(DecodeError::Invalid));
-        assert_eq!(Packet::decode_checked(b"PWRP\x06"), Err(DecodeError::Invalid));
+        assert_eq!(
+            Packet::decode_checked(b"NOPE\x01\x01"),
+            Err(DecodeError::Invalid)
+        );
+        assert_eq!(
+            Packet::decode_checked(b"PLNK\x01\x01"),
+            Err(DecodeError::Invalid)
+        );
+        assert_eq!(
+            Packet::decode_checked(b"PWRP\x03\x00"),
+            Err(DecodeError::Invalid)
+        );
+        assert_eq!(
+            Packet::decode_checked(b"PWRP\x05\x00"),
+            Err(DecodeError::Invalid)
+        );
+        assert_eq!(
+            Packet::decode_checked(b"PWRP\x06"),
+            Err(DecodeError::Invalid)
+        );
     }
 }

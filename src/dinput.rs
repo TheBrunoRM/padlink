@@ -86,22 +86,13 @@ pub fn is_xinput_device_path(path: &str) -> bool {
 }
 
 fn parse_hex_tag_u16(path: &str, tag: &[u8]) -> Option<u16> {
-    let bytes = path.as_bytes();
-    let total = tag.len() + 4;
-    if bytes.len() < total {
-        return None;
-    }
-    for i in 0..=bytes.len() - total {
-        if bytes[i..i + tag.len()].eq_ignore_ascii_case(tag) {
-            let hex_slice = &bytes[i + tag.len()..i + total];
-            if let Ok(s) = std::str::from_utf8(hex_slice)
-                && let Ok(val) = u16::from_str_radix(s, 16)
-            {
-                return Some(val);
-            }
+    path.as_bytes().windows(tag.len() + 4).find_map(|window| {
+        let (head, hex) = window.split_at(tag.len());
+        if !head.eq_ignore_ascii_case(tag) {
+            return None;
         }
-    }
-    None
+        u16::from_str_radix(std::str::from_utf8(hex).ok()?, 16).ok()
+    })
 }
 
 /// Parses `VID_xxxx` and `PID_xxxx` (4 ASCII hex digits each, case-insensitive)
@@ -374,7 +365,9 @@ fn parse_sdl_vid_pid(guid_hex: &str) -> Option<(u16, u16)> {
         return None;
     }
     let vid = u16::from_str_radix(&guid_hex[8..12], 16).ok()?.swap_bytes();
-    let pid = u16::from_str_radix(&guid_hex[16..20], 16).ok()?.swap_bytes();
+    let pid = u16::from_str_radix(&guid_hex[16..20], 16)
+        .ok()?
+        .swap_bytes();
     Some((vid, pid))
 }
 
@@ -433,10 +426,11 @@ impl ControllerMapping {
             let key = key.trim();
             let val = val.trim();
 
-            if key.eq_ignore_ascii_case("platform") {
-                if !val.eq_ignore_ascii_case("windows") {
-                    return None;
-                }
+            let is_platform = key.eq_ignore_ascii_case("platform");
+            if is_platform && !val.eq_ignore_ascii_case("windows") {
+                return None;
+            }
+            if is_platform {
                 continue;
             }
 
@@ -444,99 +438,102 @@ impl ControllerMapping {
                 continue;
             };
 
-            let matched = match key {
-                "a" => {
-                    mapping.buttons.push((src, BTN_A));
-                    true
-                }
-                "b" => {
-                    mapping.buttons.push((src, BTN_B));
-                    true
-                }
-                "x" => {
-                    mapping.buttons.push((src, BTN_X));
-                    true
-                }
-                "y" => {
-                    mapping.buttons.push((src, BTN_Y));
-                    true
-                }
-                "leftshoulder" => {
-                    mapping.buttons.push((src, BTN_LB));
-                    true
-                }
-                "rightshoulder" => {
-                    mapping.buttons.push((src, BTN_RB));
-                    true
-                }
-                "back" => {
-                    mapping.buttons.push((src, BTN_BACK));
-                    true
-                }
-                "start" => {
-                    mapping.buttons.push((src, BTN_START));
-                    true
-                }
-                "guide" => {
-                    mapping.buttons.push((src, BTN_GUIDE));
-                    true
-                }
-                "leftstick" => {
-                    mapping.buttons.push((src, BTN_LS));
-                    true
-                }
-                "rightstick" => {
-                    mapping.buttons.push((src, BTN_RS));
-                    true
-                }
-                "dpup" => {
-                    mapping.buttons.push((src, BTN_DPAD_UP));
-                    true
-                }
-                "dpdown" => {
-                    mapping.buttons.push((src, BTN_DPAD_DOWN));
-                    true
-                }
-                "dpleft" => {
-                    mapping.buttons.push((src, BTN_DPAD_LEFT));
-                    true
-                }
-                "dpright" => {
-                    mapping.buttons.push((src, BTN_DPAD_RIGHT));
-                    true
-                }
-                "lefttrigger" => {
-                    mapping.left_trigger = Some(src);
-                    true
-                }
-                "righttrigger" => {
-                    mapping.right_trigger = Some(src);
-                    true
-                }
-                "leftx" => {
-                    mapping.left_x = Some(src);
-                    true
-                }
-                "lefty" => {
-                    mapping.left_y = Some(src);
-                    true
-                }
-                "rightx" => {
-                    mapping.right_x = Some(src);
-                    true
-                }
-                "righty" => {
-                    mapping.right_y = Some(src);
-                    true
-                }
-                _ => false,
-            };
-            if matched {
-                has_any_binding = true;
-            }
+            has_any_binding |= mapping.apply_binding(key, src);
         }
 
         has_any_binding.then_some(mapping)
+    }
+
+    /// Binds `src` to the SDL2 mapping key (`a`, `dpup`, `leftx`, ...).
+    /// Returns `false` for unrecognised keys.
+    fn apply_binding(&mut self, key: &str, src: InputSource) -> bool {
+        match key {
+            "a" => {
+                self.buttons.push((src, BTN_A));
+                true
+            }
+            "b" => {
+                self.buttons.push((src, BTN_B));
+                true
+            }
+            "x" => {
+                self.buttons.push((src, BTN_X));
+                true
+            }
+            "y" => {
+                self.buttons.push((src, BTN_Y));
+                true
+            }
+            "leftshoulder" => {
+                self.buttons.push((src, BTN_LB));
+                true
+            }
+            "rightshoulder" => {
+                self.buttons.push((src, BTN_RB));
+                true
+            }
+            "back" => {
+                self.buttons.push((src, BTN_BACK));
+                true
+            }
+            "start" => {
+                self.buttons.push((src, BTN_START));
+                true
+            }
+            "guide" => {
+                self.buttons.push((src, BTN_GUIDE));
+                true
+            }
+            "leftstick" => {
+                self.buttons.push((src, BTN_LS));
+                true
+            }
+            "rightstick" => {
+                self.buttons.push((src, BTN_RS));
+                true
+            }
+            "dpup" => {
+                self.buttons.push((src, BTN_DPAD_UP));
+                true
+            }
+            "dpdown" => {
+                self.buttons.push((src, BTN_DPAD_DOWN));
+                true
+            }
+            "dpleft" => {
+                self.buttons.push((src, BTN_DPAD_LEFT));
+                true
+            }
+            "dpright" => {
+                self.buttons.push((src, BTN_DPAD_RIGHT));
+                true
+            }
+            "lefttrigger" => {
+                self.left_trigger = Some(src);
+                true
+            }
+            "righttrigger" => {
+                self.right_trigger = Some(src);
+                true
+            }
+            "leftx" => {
+                self.left_x = Some(src);
+                true
+            }
+            "lefty" => {
+                self.left_y = Some(src);
+                true
+            }
+            "rightx" => {
+                self.right_x = Some(src);
+                true
+            }
+            "righty" => {
+                self.right_y = Some(src);
+                true
+            }
+            _ => false,
+        }
     }
 
     fn resolve_axis(
@@ -706,17 +703,39 @@ pub fn map_generic_fallback(raw: &DiRawState, caps: &DiAxisCaps) -> GamepadState
     let pressed = |idx: usize| -> bool { (raw.buttons[idx] & 0x80) != 0 };
 
     let mut buttons = pov_to_dpad_buttons(raw.povs[0]);
-    if pressed(0) { buttons |= BTN_Y; }
-    if pressed(1) { buttons |= BTN_B; }
-    if pressed(2) { buttons |= BTN_A; }
-    if pressed(3) { buttons |= BTN_X; }
-    if pressed(4) { buttons |= BTN_LB; }
-    if pressed(5) { buttons |= BTN_RB; }
-    if pressed(8) { buttons |= BTN_BACK; }
-    if pressed(9) { buttons |= BTN_START; }
-    if pressed(10) { buttons |= BTN_LS; }
-    if pressed(11) { buttons |= BTN_RS; }
-    if pressed(12) { buttons |= BTN_GUIDE; }
+    if pressed(0) {
+        buttons |= BTN_Y;
+    }
+    if pressed(1) {
+        buttons |= BTN_B;
+    }
+    if pressed(2) {
+        buttons |= BTN_A;
+    }
+    if pressed(3) {
+        buttons |= BTN_X;
+    }
+    if pressed(4) {
+        buttons |= BTN_LB;
+    }
+    if pressed(5) {
+        buttons |= BTN_RB;
+    }
+    if pressed(8) {
+        buttons |= BTN_BACK;
+    }
+    if pressed(9) {
+        buttons |= BTN_START;
+    }
+    if pressed(10) {
+        buttons |= BTN_LS;
+    }
+    if pressed(11) {
+        buttons |= BTN_RS;
+    }
+    if pressed(12) {
+        buttons |= BTN_GUIDE;
+    }
 
     let lt = if pressed(6) { 255 } else { 0 };
     let rt = if pressed(7) { 255 } else { 0 };
@@ -728,10 +747,7 @@ pub fn map_generic_fallback(raw: &DiRawState, caps: &DiAxisCaps) -> GamepadState
         0
     };
     let ly = if !any_axis || caps.present[AXIS_Y] {
-        invert_i16_axis(normalize_axis_signed(
-            raw.axes[AXIS_Y],
-            caps.ranges[AXIS_Y],
-        ))
+        invert_i16_axis(normalize_axis_signed(raw.axes[AXIS_Y], caps.ranges[AXIS_Y]))
     } else {
         0
     };
@@ -810,14 +826,11 @@ pub struct MappingDb {
 
 impl MappingDb {
     pub fn from_builtin_and_custom(extra_config: Option<&str>) -> Self {
-        let mut user_mappings = Vec::new();
-        if let Some(cfg) = extra_config {
-            for line in cfg.lines() {
-                if let Some(m) = ControllerMapping::parse_sdl_line(line) {
-                    user_mappings.push(m);
-                }
-            }
-        }
+        let user_mappings = extra_config
+            .into_iter()
+            .flat_map(str::lines)
+            .filter_map(ControllerMapping::parse_sdl_line)
+            .collect();
         let builtin_mappings = BUILTIN_SDL_MAPPINGS
             .iter()
             .filter_map(|line| ControllerMapping::parse_sdl_line(line))
@@ -891,7 +904,9 @@ mod win {
         DirectInput8Create, GUID_POV, GUID_RxAxis, GUID_RyAxis, GUID_RzAxis, GUID_Slider,
         GUID_XAxis, GUID_YAxis, GUID_ZAxis, IDirectInput8W, IDirectInputDevice8W,
     };
-    use windows::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, GetLastError, HINSTANCE, HWND};
+    use windows::Win32::Foundation::{
+        ERROR_INSUFFICIENT_BUFFER, GetLastError, HANDLE, HINSTANCE, HWND,
+    };
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::Input::{
         GetRawInputDeviceInfoW, GetRawInputDeviceList, RAWINPUTDEVICELIST, RID_DEVICE_INFO,
@@ -984,6 +999,50 @@ mod win {
         objs
     }
 
+    /// Reads the device interface path of a Raw Input device, or `None` on failure.
+    fn raw_input_device_path(device: HANDLE) -> Option<String> {
+        let handle = Some(device);
+        let mut name_len = 0u32;
+        let probe = unsafe { GetRawInputDeviceInfoW(handle, RIDI_DEVICENAME, None, &mut name_len) };
+        if probe == u32::MAX || name_len == 0 {
+            return None;
+        }
+
+        let mut name_buf = vec![0u16; name_len as usize];
+        let read = unsafe {
+            GetRawInputDeviceInfoW(
+                handle,
+                RIDI_DEVICENAME,
+                Some(name_buf.as_mut_ptr().cast::<c_void>()),
+                &mut name_len,
+            )
+        };
+        (read != u32::MAX).then(|| utf16_to_string(&name_buf))
+    }
+
+    /// Reads the HID `(vid, pid)` of a Raw Input device, ignoring zeroed or non-HID entries.
+    fn raw_input_hid_vid_pid(device: HANDLE) -> Option<(u16, u16)> {
+        let mut info = RID_DEVICE_INFO {
+            cbSize: size_of::<RID_DEVICE_INFO>() as u32,
+            ..Default::default()
+        };
+        let mut info_size = size_of::<RID_DEVICE_INFO>() as u32;
+        let read = unsafe {
+            GetRawInputDeviceInfoW(
+                Some(device),
+                RIDI_DEVICEINFO,
+                Some((&mut info as *mut RID_DEVICE_INFO).cast::<c_void>()),
+                &mut info_size,
+            )
+        };
+        if read == u32::MAX || info.dwType != RIM_TYPEHID {
+            return None;
+        }
+        let hid = unsafe { info.Anonymous.hid };
+        let vid_pid = (hid.dwVendorId as u16, hid.dwProductId as u16);
+        (vid_pid != (0, 0)).then_some(vid_pid)
+    }
+
     /// Queries the Windows Raw Input device list for HID devices containing `"IG_"`
     /// and returns their `(vid, pid)` pairs for fast XInput deduplication without WMI.
     /// Returns `None` if enumeration fails (e.g. repeated hotplug races) so callers can
@@ -1031,59 +1090,14 @@ mod win {
             if item.dwType != RIM_TYPEHID {
                 continue;
             }
-            let handle = Some(item.hDevice);
-
-            let mut name_len = 0u32;
-            if unsafe {
-                GetRawInputDeviceInfoW(handle, RIDI_DEVICENAME, None, &mut name_len)
-            } == u32::MAX
-                || name_len == 0
-            {
+            let Some(path) = raw_input_device_path(item.hDevice) else {
                 continue;
-            }
-
-            let mut name_buf = vec![0u16; name_len as usize];
-            if unsafe {
-                GetRawInputDeviceInfoW(
-                    handle,
-                    RIDI_DEVICENAME,
-                    Some(name_buf.as_mut_ptr().cast::<c_void>()),
-                    &mut name_len,
-                )
-            } == u32::MAX
-            {
-                continue;
-            }
-
-            let path = utf16_to_string(&name_buf);
+            };
             if !is_xinput_device_path(&path) {
                 continue;
             }
-            if let Some(vp) = extract_xinput_vid_pid(&path) {
-                xinput_ids.insert(vp);
-            }
-
-            let mut info = RID_DEVICE_INFO {
-                cbSize: size_of::<RID_DEVICE_INFO>() as u32,
-                ..Default::default()
-            };
-            let mut info_size = size_of::<RID_DEVICE_INFO>() as u32;
-            if unsafe {
-                GetRawInputDeviceInfoW(
-                    handle,
-                    RIDI_DEVICEINFO,
-                    Some((&mut info as *mut RID_DEVICE_INFO).cast::<c_void>()),
-                    &mut info_size,
-                )
-            } != u32::MAX
-                && info.dwType == RIM_TYPEHID
-            {
-                let hid = unsafe { info.Anonymous.hid };
-                let vp = (hid.dwVendorId as u16, hid.dwProductId as u16);
-                if vp != (0, 0) {
-                    xinput_ids.insert(vp);
-                }
-            }
+            xinput_ids.extend(extract_xinput_vid_pid(&path));
+            xinput_ids.extend(raw_input_hid_vid_pid(item.hDevice));
         }
 
         Some(xinput_ids)
@@ -1128,10 +1142,7 @@ mod win {
         pov_count: usize,
     }
 
-    fn axis_slot_for_object(
-        guid_type: GUID,
-        slider_seen: &mut usize,
-    ) -> Option<usize> {
+    fn axis_slot_for_object(guid_type: GUID, slider_seen: &mut usize) -> Option<usize> {
         if guid_type == GUID_XAxis {
             Some(AXIS_X)
         } else if guid_type == GUID_YAxis {
@@ -1483,8 +1494,10 @@ mod win {
                         let _ = unsafe { dev.device.Poll() };
                     }
                     unsafe {
-                        dev.device
-                            .GetDeviceState(state_size, (&mut js as *mut DIJOYSTATE).cast::<c_void>())
+                        dev.device.GetDeviceState(
+                            state_size,
+                            (&mut js as *mut DIJOYSTATE).cast::<c_void>(),
+                        )
                     }
                 };
 
@@ -1803,8 +1816,10 @@ mod tests {
     fn is_xinput_device_path_and_guid_deduplication() {
         let x360 = r"\\?\HID#VID_045E&PID_028E&IG_00#7&123456&0&0000#{4d1e55b2-f16f-11cf-88cb-001111000030}";
         let xone = r"\\?\hid#vid_045e&pid_02ea&ig_01#8&abcdef&0&0000#{4d1e55b2-f16f-11cf-88cb-001111000030}";
-        let ds4 = r"\\?\HID#VID_054C&PID_09CC#6&11223344&0&0000#{4d1e55b2-f16f-11cf-88cb-001111000030}";
-        let generic = r"\\?\HID#VID_0079&PID_0006#6&deadbeef&0&0000#{4d1e55b2-f16f-11cf-88cb-001111000030}";
+        let ds4 =
+            r"\\?\HID#VID_054C&PID_09CC#6&11223344&0&0000#{4d1e55b2-f16f-11cf-88cb-001111000030}";
+        let generic =
+            r"\\?\HID#VID_0079&PID_0006#6&deadbeef&0&0000#{4d1e55b2-f16f-11cf-88cb-001111000030}";
 
         assert!(is_xinput_device_path(x360));
         assert!(is_xinput_device_path(xone));

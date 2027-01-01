@@ -178,8 +178,7 @@ fn send_pad_state(
     // Button transitions and keepalives always send immediately; analog-only jitter
     // is rate-limited so noisy sticks cannot flood UDP or wrap the 16-bit sequence number,
     // while `pending_analog` ensures the latest value flushes promptly at MIN_ANALOG_INTERVAL.
-    let (should_send, pending_analog) =
-        decide_state_send(state_changed, buttons_changed, elapsed);
+    let (should_send, pending_analog) = decide_state_send(state_changed, buttons_changed, elapsed);
     pad.pending_analog = pending_analog;
 
     if should_send {
@@ -219,35 +218,72 @@ fn send_pad_state(
 /// non-loopback IPv4 interfaces. On Windows machines with multiple adapters (Wi-Fi, Ethernet,
 /// WSL2, Docker, VPNs), limited broadcast (`255.255.255.255`) only leaves the single lowest-metric
 /// interface, so directed subnet broadcasts ensure LAN servers are still discovered.
+fn subnet_broadcast(ip: Ipv4Addr, netmask: Ipv4Addr) -> Option<Ipv4Addr> {
+    let mask = u32::from(netmask);
+    if mask == u32::MAX || mask == 0 {
+        return None;
+    }
+    Some(Ipv4Addr::from(u32::from(ip) | !mask))
+}
+
+/// Returns the usable IPv4 broadcast address of an active, non-loopback interface, if any.
+fn iface_broadcast_addr(iface: &if_addrs::Interface) -> Option<Ipv4Addr> {
+    if !iface.is_oper_up() || iface.is_loopback() || iface.is_link_local() {
+        return None;
+    }
+    let IfAddr::V4(v4) = &iface.addr else {
+        return None;
+    };
+    let bcast = v4
+        .broadcast
+        .or_else(|| subnet_broadcast(v4.ip, v4.netmask))?;
+    (!bcast.is_unspecified() && !bcast.is_loopback()).then_some(bcast)
+}
+
 fn broadcast_targets(port: u16) -> Vec<SocketAddr> {
     let mut targets = HashSet::new();
     targets.insert(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::BROADCAST, port)));
 
-    if let Ok(ifaces) = if_addrs::get_if_addrs() {
-        for iface in ifaces {
-            if !iface.is_oper_up() || iface.is_loopback() || iface.is_link_local() {
-                continue;
-            }
-            if let IfAddr::V4(v4) = iface.addr {
-                let bcast = v4.broadcast.or_else(|| {
-                    let mask = u32::from(v4.netmask);
-                    if mask == u32::MAX || mask == 0 {
-                        None
-                    } else {
-                        Some(Ipv4Addr::from(u32::from(v4.ip) | !mask))
-                    }
-                });
-                if let Some(ip) = bcast
-                    && !ip.is_unspecified()
-                    && !ip.is_loopback()
-                {
-                    targets.insert(SocketAddr::V4(SocketAddrV4::new(ip, port)));
-                }
-            }
-        }
-    }
+    let ifaces = if_addrs::get_if_addrs().unwrap_or_default();
+    targets.extend(
+        ifaces
+            .iter()
+            .filter_map(iface_broadcast_addr)
+            .map(|ip| SocketAddr::V4(SocketAddrV4::new(ip, port))),
+    );
 
     targets.into_iter().collect()
+}
+
+fn send_discovery(socket: &UdpSocket, targets: &[SocketAddr], pkt: &[u8]) {
+    for &addr in targets {
+        let _ = socket.send_to(pkt, addr);
+    }
+}
+
+/// Handles one datagram received during discovery: records new servers and warns once per
+/// peer about protocol version mismatches.
+fn process_discovery_reply(
+    datagram: &[u8],
+    src: SocketAddr,
+    seen: &mut HashSet<SocketAddr>,
+    mismatch_warned: &mut HashSet<SocketAddr>,
+    found: &mut Vec<DiscoveredServer>,
+) {
+    match Packet::decode_checked(datagram) {
+        Ok(Packet::Offer { hostname }) if seen.insert(src) => {
+            found.push(DiscoveredServer {
+                addr: src,
+                hostname,
+            });
+        }
+        Err(DecodeError::VersionMismatch { found: server_ver }) if mismatch_warned.insert(src) => {
+            log_info(&format!(
+                "[WARN] Server at {src} uses protocol v{server_ver}, but this client uses v{PROTOCOL_VERSION}. Update both machines from {RELEASES_URL}"
+            ));
+        }
+        _ => {}
+    }
 }
 
 pub fn discover_servers(port: u16) -> io::Result<Vec<DiscoveredServer>> {
@@ -267,41 +303,28 @@ pub fn discover_servers(port: u16) -> io::Result<Vec<DiscoveredServer>> {
 
     while start.elapsed() < DISCOVERY_WINDOW {
         if last_send.is_none_or(|t| t.elapsed() >= DISCOVERY_SEND_INTERVAL) {
-            for &addr in &targets {
-                let _ = socket.send_to(&discover_pkt, addr);
-            }
+            send_discovery(&socket, &targets, &discover_pkt);
             last_send = Some(Instant::now());
         }
 
-        match socket.recv_from(&mut buf) {
-            Ok((len, src)) => match Packet::decode_checked(&buf[..len]) {
-                Ok(Packet::Offer { hostname }) if seen.insert(src) => {
-                    found.push(DiscoveredServer {
-                        addr: src,
-                        hostname,
-                    });
-                }
-                Err(DecodeError::VersionMismatch { found: server_ver })
-                    if mismatch_warned.insert(src) =>
-                {
-                    log_info(&format!(
-                        "[WARN] Server at {src} uses protocol v{server_ver}, but this client uses v{PROTOCOL_VERSION}. Update both machines from {RELEASES_URL}"
-                    ));
-                }
-                _ => {}
-            },
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    io::ErrorKind::WouldBlock
-                        | io::ErrorKind::TimedOut
-                        | io::ErrorKind::ConnectionReset
-                ) => {}
-            Err(_) => {}
-        }
+        // Receive errors (timeouts, connection resets) are expected and simply ignored.
+        let Ok((len, src)) = socket.recv_from(&mut buf) else {
+            continue;
+        };
+        process_discovery_reply(
+            &buf[..len],
+            src,
+            &mut seen,
+            &mut mismatch_warned,
+            &mut found,
+        );
     }
 
-    found.sort_by(|a, b| a.hostname.cmp(&b.hostname).then_with(|| a.addr.cmp(&b.addr)));
+    found.sort_by(|a, b| {
+        a.hostname
+            .cmp(&b.hostname)
+            .then_with(|| a.addr.cmp(&b.addr))
+    });
     Ok(found)
 }
 
@@ -314,11 +337,14 @@ fn next_free_net_id(used_ids: impl IntoIterator<Item = u8>) -> Option<u8> {
 /// should be deferred until `MIN_ANALOG_INTERVAL` elapses (instead of waiting
 /// up to `KEEPALIVE_INTERVAL`).
 #[inline]
-fn decide_state_send(state_changed: bool, buttons_changed: bool, elapsed: Duration) -> (bool, bool) {
+fn decide_state_send(
+    state_changed: bool,
+    buttons_changed: bool,
+    elapsed: Duration,
+) -> (bool, bool) {
     let needs_keepalive = elapsed >= KEEPALIVE_INTERVAL;
-    let should_send = buttons_changed
-        || needs_keepalive
-        || (state_changed && elapsed >= MIN_ANALOG_INTERVAL);
+    let should_send =
+        buttons_changed || needs_keepalive || (state_changed && elapsed >= MIN_ANALOG_INTERVAL);
     let pending_analog = !should_send && state_changed;
     (should_send, pending_analog)
 }
@@ -372,7 +398,29 @@ fn axis_trigger_to_unit(val: f32) -> f32 {
     ((val + 1.0) * 0.5).clamp(0.0, 1.0)
 }
 
-/// Reads the full gamepad state using forward `EvCode -> AxisOrBtn` lookups on the cached state.
+/// Maps a pressed gilrs digital button to its protocol `BTN_*` bit (`0` if unmapped).
+#[cfg(not(target_os = "windows"))]
+fn gilrs_button_mask(btn: Button) -> u16 {
+    match btn {
+        Button::South => BTN_A,
+        Button::East => BTN_B,
+        Button::West => BTN_X,
+        Button::North => BTN_Y,
+        Button::LeftTrigger => BTN_LB,
+        Button::RightTrigger => BTN_RB,
+        Button::Select => BTN_BACK,
+        Button::Start => BTN_START,
+        Button::Mode => BTN_GUIDE,
+        Button::LeftThumb => BTN_LS,
+        Button::RightThumb => BTN_RS,
+        Button::DPadUp => BTN_DPAD_UP,
+        Button::DPadDown => BTN_DPAD_DOWN,
+        Button::DPadLeft => BTN_DPAD_LEFT,
+        Button::DPadRight => BTN_DPAD_RIGHT,
+        _ => 0,
+    }
+}
+
 #[cfg(not(target_os = "windows"))]
 fn read_gamepad_state(gamepad: &Gamepad<'_>) -> GamepadState {
     let mut buttons: u16 = 0;
@@ -386,61 +434,62 @@ fn read_gamepad_state(gamepad: &Gamepad<'_>) -> GamepadState {
     let mut dpad_y: f32 = 0.0;
 
     for (code, data) in gamepad.state().buttons() {
-        if let Some(AxisOrBtn::Btn(btn)) = gamepad.axis_or_btn_name(code) {
-            match btn {
-                Button::LeftTrigger2 => lt_f = lt_f.max(finite_or_zero(data.value())),
-                Button::RightTrigger2 => rt_f = rt_f.max(finite_or_zero(data.value())),
-                _ if data.is_pressed() => match btn {
-                    Button::South => buttons |= BTN_A,
-                    Button::East => buttons |= BTN_B,
-                    Button::West => buttons |= BTN_X,
-                    Button::North => buttons |= BTN_Y,
-                    Button::LeftTrigger => buttons |= BTN_LB,
-                    Button::RightTrigger => buttons |= BTN_RB,
-                    Button::Select => buttons |= BTN_BACK,
-                    Button::Start => buttons |= BTN_START,
-                    Button::Mode => buttons |= BTN_GUIDE,
-                    Button::LeftThumb => buttons |= BTN_LS,
-                    Button::RightThumb => buttons |= BTN_RS,
-                    Button::DPadUp => buttons |= BTN_DPAD_UP,
-                    Button::DPadDown => buttons |= BTN_DPAD_DOWN,
-                    Button::DPadLeft => buttons |= BTN_DPAD_LEFT,
-                    Button::DPadRight => buttons |= BTN_DPAD_RIGHT,
-                    _ => {}
-                },
-                _ => {}
-            }
+        let Some(AxisOrBtn::Btn(btn)) = gamepad.axis_or_btn_name(code) else {
+            continue;
+        };
+        match btn {
+            Button::LeftTrigger2 => lt_f = lt_f.max(finite_or_zero(data.value())),
+            Button::RightTrigger2 => rt_f = rt_f.max(finite_or_zero(data.value())),
+            _ if data.is_pressed() => buttons |= gilrs_button_mask(btn),
+            _ => {}
         }
     }
 
     // Also query D-Pad buttons via `is_pressed` so synthetic codes inserted by `axis_dpad_to_button`
     // on controllers without explicit D-Pad button mappings are still picked up.
-    if gamepad.is_pressed(Button::DPadUp) { buttons |= BTN_DPAD_UP; }
-    if gamepad.is_pressed(Button::DPadDown) { buttons |= BTN_DPAD_DOWN; }
-    if gamepad.is_pressed(Button::DPadLeft) { buttons |= BTN_DPAD_LEFT; }
-    if gamepad.is_pressed(Button::DPadRight) { buttons |= BTN_DPAD_RIGHT; }
+    if gamepad.is_pressed(Button::DPadUp) {
+        buttons |= BTN_DPAD_UP;
+    }
+    if gamepad.is_pressed(Button::DPadDown) {
+        buttons |= BTN_DPAD_DOWN;
+    }
+    if gamepad.is_pressed(Button::DPadLeft) {
+        buttons |= BTN_DPAD_LEFT;
+    }
+    if gamepad.is_pressed(Button::DPadRight) {
+        buttons |= BTN_DPAD_RIGHT;
+    }
 
     for (code, data) in gamepad.state().axes() {
-        if let Some(AxisOrBtn::Axis(axis)) = gamepad.axis_or_btn_name(code) {
-            let v = finite_or_zero(data.value());
-            match axis {
-                Axis::LeftStickX => lx_f = v,
-                Axis::LeftStickY => ly_f = v,
-                Axis::RightStickX => rx_f = v,
-                Axis::RightStickY => ry_f = v,
-                Axis::LeftZ => lt_f = lt_f.max(axis_trigger_to_unit(data.value())),
-                Axis::RightZ => rt_f = rt_f.max(axis_trigger_to_unit(data.value())),
-                Axis::DPadX => dpad_x = v,
-                Axis::DPadY => dpad_y = v,
-                _ => {}
-            }
+        let Some(AxisOrBtn::Axis(axis)) = gamepad.axis_or_btn_name(code) else {
+            continue;
+        };
+        let v = finite_or_zero(data.value());
+        match axis {
+            Axis::LeftStickX => lx_f = v,
+            Axis::LeftStickY => ly_f = v,
+            Axis::RightStickX => rx_f = v,
+            Axis::RightStickY => ry_f = v,
+            Axis::LeftZ => lt_f = lt_f.max(axis_trigger_to_unit(data.value())),
+            Axis::RightZ => rt_f = rt_f.max(axis_trigger_to_unit(data.value())),
+            Axis::DPadX => dpad_x = v,
+            Axis::DPadY => dpad_y = v,
+            _ => {}
         }
     }
 
-    if dpad_x < -0.5 { buttons |= BTN_DPAD_LEFT; }
-    if dpad_x > 0.5 { buttons |= BTN_DPAD_RIGHT; }
-    if dpad_y > 0.5 { buttons |= BTN_DPAD_UP; }
-    if dpad_y < -0.5 { buttons |= BTN_DPAD_DOWN; }
+    if dpad_x < -0.5 {
+        buttons |= BTN_DPAD_LEFT;
+    }
+    if dpad_x > 0.5 {
+        buttons |= BTN_DPAD_RIGHT;
+    }
+    if dpad_y > 0.5 {
+        buttons |= BTN_DPAD_UP;
+    }
+    if dpad_y < -0.5 {
+        buttons |= BTN_DPAD_DOWN;
+    }
 
     GamepadState {
         buttons,
@@ -613,6 +662,48 @@ impl HeartbeatState {
     }
 }
 
+fn warn_protocol_mismatch(heartbeat: &mut HeartbeatState, found: u8) {
+    let now = Instant::now();
+    let cooling_down = heartbeat
+        .last_mismatch_warn
+        .is_some_and(|t| now.duration_since(t) < WARN_LOG_COOLDOWN);
+    if cooling_down {
+        return;
+    }
+    heartbeat.last_mismatch_warn = Some(now);
+    log_info(&format!(
+        "[WARN] Server uses protocol v{found}, but this client uses v{PROTOCOL_VERSION}. Update both machines from {RELEASES_URL}"
+    ));
+}
+
+fn handle_rumble_packet(
+    session: &mut ClientSession<'_>,
+    controller_id: u8,
+    rumble: RumbleState,
+    now: Instant,
+    on_rumble: &mut impl FnMut(LocalPadKey, &mut TrackedPad, RumbleState, Instant),
+) {
+    let Some((&key, pad)) = session
+        .tracked
+        .iter_mut()
+        .find(|(_, p)| p.net_id == controller_id)
+    else {
+        return;
+    };
+    let changed = rumble != pad.last_rumble;
+    on_rumble(key, pad, rumble, now);
+    if !changed {
+        return;
+    }
+    log_verbose(
+        session.verbose,
+        &format!(
+            "[RUMBLE RX] pad#{controller_id} large={} small={}",
+            rumble.large, rumble.small
+        ),
+    );
+}
+
 fn drain_server_packets(
     server_addr: SocketAddr,
     session: &mut ClientSession<'_>,
@@ -621,61 +712,25 @@ fn drain_server_packets(
     mut on_rumble: impl FnMut(LocalPadKey, &mut TrackedPad, RumbleState, Instant),
 ) {
     for _ in 0..MAX_RX_PACKETS_PER_TICK {
-        match session.socket.recv(rx_buf) {
-            Ok(len) => match Packet::decode_checked(&rx_buf[..len]) {
-                Ok(Packet::Ack) => {
-                    heartbeat.mark_connected(server_addr, Instant::now());
-                }
-                Ok(Packet::Rumble {
-                    controller_id,
-                    rumble,
-                }) => {
-                    let now = Instant::now();
-                    heartbeat.mark_connected(server_addr, now);
-
-                    if let Some((&key, pad)) = session
-                        .tracked
-                        .iter_mut()
-                        .find(|(_, p)| p.net_id == controller_id)
-                    {
-                        let changed = rumble != pad.last_rumble;
-                        on_rumble(key, pad, rumble, now);
-                        if changed {
-                            log_verbose(
-                                session.verbose,
-                                &format!(
-                                    "[RUMBLE RX] pad#{controller_id} large={} small={}",
-                                    rumble.large, rumble.small
-                                ),
-                            );
-                        }
-                    }
-                }
-                Err(DecodeError::VersionMismatch { found }) => {
-                    let now = Instant::now();
-                    if heartbeat
-                        .last_mismatch_warn
-                        .is_none_or(|t| now.duration_since(t) >= WARN_LOG_COOLDOWN)
-                    {
-                        heartbeat.last_mismatch_warn = Some(now);
-                        log_info(&format!(
-                            "[WARN] Server uses protocol v{found}, but this client uses v{PROTOCOL_VERSION}. Update both machines from {RELEASES_URL}"
-                        ));
-                    }
-                }
-                _ => {}
-            },
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    io::ErrorKind::WouldBlock
-                        | io::ErrorKind::TimedOut
-                        | io::ErrorKind::ConnectionReset
-                ) =>
-            {
-                break;
+        // WouldBlock / TimedOut / ConnectionReset mean "nothing more to read"; any other
+        // error also ends this tick's drain.
+        let Ok(len) = session.socket.recv(rx_buf) else {
+            break;
+        };
+        match Packet::decode_checked(&rx_buf[..len]) {
+            Ok(Packet::Ack) => heartbeat.mark_connected(server_addr, Instant::now()),
+            Ok(Packet::Rumble {
+                controller_id,
+                rumble,
+            }) => {
+                let now = Instant::now();
+                heartbeat.mark_connected(server_addr, now);
+                handle_rumble_packet(session, controller_id, rumble, now, &mut on_rumble);
             }
-            Err(_) => break,
+            Err(DecodeError::VersionMismatch { found }) => {
+                warn_protocol_mismatch(heartbeat, found);
+            }
+            _ => {}
         }
     }
 }
@@ -714,6 +769,38 @@ fn register_dinput_devices(
 }
 
 #[cfg(target_os = "windows")]
+fn send_or_register_xinput_pad(
+    session: &mut ClientSession<'_>,
+    key: LocalPadKey,
+    slot: u8,
+    state: GamepadState,
+    now: Instant,
+    verb: &str,
+) {
+    let Some(pad) = session.tracked.get_mut(&key) else {
+        session.register_pad(
+            key,
+            PadMeta {
+                name: format!("Xbox Controller #{}", slot + 1),
+                backend_tag: XINPUT_TAG,
+                detail: "rumble: yes",
+                verb,
+            },
+            state,
+        );
+        return;
+    };
+    send_pad_state(
+        session.socket,
+        pad,
+        &mut session.last_seq_by_net_id,
+        session.verbose,
+        state,
+        now,
+    );
+}
+
+#[cfg(target_os = "windows")]
 fn poll_xinput_devices(
     xinput: &mut crate::xinput::XInputManager,
     session: &mut ClientSession<'_>,
@@ -727,33 +814,77 @@ fn poll_xinput_devices(
         let key = LocalPadKey::XInput(slot);
         match outcome {
             crate::xinput::SlotPoll::Connected(state) => {
-                if let Some(pad) = session.tracked.get_mut(&key) {
-                    send_pad_state(
-                        session.socket,
-                        pad,
-                        &mut session.last_seq_by_net_id,
-                        session.verbose,
-                        state,
-                        now,
-                    );
-                } else {
-                    session.register_pad(
-                        key,
-                        PadMeta {
-                            name: format!("Xbox Controller #{}", slot + 1),
-                            backend_tag: XINPUT_TAG,
-                            detail: "rumble: yes",
-                            verb,
-                        },
-                        state,
-                    );
-                }
+                send_or_register_xinput_pad(session, key, slot, state, now, verb);
             }
             crate::xinput::SlotPoll::Disconnected => {
                 session.disconnect_pad(key);
             }
             crate::xinput::SlotPoll::Skipped => {}
         }
+    }
+}
+
+/// Routes a server rumble request to the XInput or DirectInput backend owning the pad.
+#[cfg(target_os = "windows")]
+fn apply_windows_rumble(
+    key: LocalPadKey,
+    pad: &mut TrackedPad,
+    rumble: RumbleState,
+    now: Instant,
+    xinput: &mut crate::xinput::XInputManager,
+    dinput: &mut Option<crate::dinput::DirectInputManager>,
+) {
+    pad.last_rumble = rumble;
+    match key {
+        LocalPadKey::XInput(slot) => xinput.set_rumble(slot, rumble, now),
+        LocalPadKey::DirectInput(guid) => {
+            if let Some(di) = dinput {
+                di.set_rumble(guid, rumble);
+            }
+        }
+    }
+}
+
+/// Resets the tracked rumble state of XInput pads whose safety timer just expired.
+#[cfg(target_os = "windows")]
+fn clear_expired_rumble(session: &mut ClientSession<'_>, expired: impl IntoIterator<Item = bool>) {
+    let expired_slots = expired
+        .into_iter()
+        .enumerate()
+        .filter_map(|(idx, is_expired)| is_expired.then_some(idx as u8));
+    for slot in expired_slots {
+        if let Some(pad) = session.tracked.get_mut(&LocalPadKey::XInput(slot)) {
+            pad.last_rumble = RumbleState::default();
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn poll_dinput_devices(
+    di: &mut crate::dinput::DirectInputManager,
+    session: &mut ClientSession<'_>,
+    now: Instant,
+) {
+    let mut disconnected: Vec<LocalPadKey> = Vec::new();
+    for (&key, pad) in session.tracked.iter_mut() {
+        let LocalPadKey::DirectInput(guid) = key else {
+            continue;
+        };
+        match di.poll_device(guid) {
+            crate::dinput::PollOutcome::State(new_state) => send_pad_state(
+                session.socket,
+                pad,
+                &mut session.last_seq_by_net_id,
+                session.verbose,
+                new_state,
+                now,
+            ),
+            crate::dinput::PollOutcome::Disconnected => disconnected.push(key),
+            crate::dinput::PollOutcome::TransientSkip => pad.pending_analog = false,
+        }
+    }
+    for key in disconnected {
+        session.disconnect_pad(key);
     }
 }
 
@@ -822,17 +953,8 @@ fn run_client_windows(
             &mut session,
             &mut heartbeat,
             &mut rx_buf,
-            |key, pad, rumble, now| match key {
-                LocalPadKey::XInput(slot) => {
-                    pad.last_rumble = rumble;
-                    xinput.set_rumble(slot, rumble, now);
-                }
-                LocalPadKey::DirectInput(guid) => {
-                    pad.last_rumble = rumble;
-                    if let Some(ref mut di) = dinput {
-                        di.set_rumble(guid, rumble);
-                    }
-                }
+            |key, pad, rumble, now| {
+                apply_windows_rumble(key, pad, rumble, now, &mut xinput, &mut dinput);
             },
         );
 
@@ -844,45 +966,12 @@ fn run_client_windows(
             now,
         );
 
-        let expired_rumble = xinput.tick_rumble_safety(now);
-        for (idx, expired) in expired_rumble.into_iter().enumerate() {
-            if expired
-                && let Some(pad) = session.tracked.get_mut(&LocalPadKey::XInput(idx as u8))
-            {
-                pad.last_rumble = RumbleState::default();
-            }
-        }
+        clear_expired_rumble(&mut session, xinput.tick_rumble_safety(now));
 
         poll_xinput_devices(&mut xinput, &mut session, now, "connected", false);
 
-        let mut dinput_disconnected: Vec<LocalPadKey> = Vec::new();
-        for (&key, pad) in session.tracked.iter_mut() {
-            if let LocalPadKey::DirectInput(guid) = key {
-                let Some(ref mut di) = dinput else {
-                    continue;
-                };
-                match di.poll_device(guid) {
-                    crate::dinput::PollOutcome::State(new_state) => {
-                        send_pad_state(
-                            session.socket,
-                            pad,
-                            &mut session.last_seq_by_net_id,
-                            session.verbose,
-                            new_state,
-                            now,
-                        );
-                    }
-                    crate::dinput::PollOutcome::Disconnected => {
-                        dinput_disconnected.push(key);
-                    }
-                    crate::dinput::PollOutcome::TransientSkip => {
-                        pad.pending_analog = false;
-                    }
-                }
-            }
-        }
-        for key in dinput_disconnected {
-            session.disconnect_pad(key);
+        if let Some(ref mut di) = dinput {
+            poll_dinput_devices(di, &mut session, now);
         }
 
         heartbeat.reset_if_idle(&mut session);
@@ -961,6 +1050,54 @@ fn handle_gilrs_event(
     }
 }
 
+/// Waits up to `wait_timeout` for the first gilrs event, then drains a bounded batch so
+/// defective hardware or noisy accelerometers can never starve rumble, keepalives, or quit.
+#[cfg(not(target_os = "windows"))]
+fn drain_gilrs_events(
+    gilrs: &mut Gilrs,
+    session: &mut ClientSession<'_>,
+    dirty_ids: &mut HashSet<GamepadId>,
+    wait_timeout: Option<Duration>,
+) {
+    let mut next_ev = next_event_filtered(gilrs, wait_timeout);
+    let mut events_this_tick = 0usize;
+    while let Some(Event { id, event, .. }) = next_ev {
+        handle_gilrs_event(gilrs, session, dirty_ids, id, event);
+        events_this_tick += 1;
+        if events_this_tick >= MAX_EVENTS_PER_TICK {
+            break;
+        }
+        next_ev = next_event_filtered(gilrs, None);
+    }
+}
+
+/// Sends state for every pad that is dirty, has a deferred analog update, or is due a keepalive.
+#[cfg(not(target_os = "windows"))]
+fn flush_gilrs_pads(
+    gilrs: &Gilrs,
+    session: &mut ClientSession<'_>,
+    dirty_ids: &HashSet<GamepadId>,
+    now: Instant,
+) {
+    for (&key, pad) in session.tracked.iter_mut() {
+        let LocalPadKey::Gilrs(gid) = key;
+        let is_dirty = dirty_ids.contains(&gid) || pad.pending_analog;
+        let needs_keepalive = now.duration_since(pad.last_sent) >= KEEPALIVE_INTERVAL;
+        if !is_dirty && !needs_keepalive {
+            continue;
+        }
+        let new_state = read_gamepad_state(&gilrs.gamepad(gid));
+        send_pad_state(
+            session.socket,
+            pad,
+            &mut session.last_seq_by_net_id,
+            session.verbose,
+            new_state,
+            now,
+        );
+    }
+}
+
 #[cfg(not(target_os = "windows"))]
 fn run_client_gilrs(
     server_addr: SocketAddr,
@@ -1004,16 +1141,7 @@ fn run_client_gilrs(
                 .filter(|p| p.pending_analog)
                 .map(|p| loop_now.duration_since(p.last_sent)),
         );
-        let mut next_ev = next_event_filtered(&mut gilrs, wait_timeout);
-        let mut events_this_tick = 0usize;
-        while let Some(Event { id, event, .. }) = next_ev {
-            handle_gilrs_event(&gilrs, &mut session, &mut dirty_ids, id, event);
-            events_this_tick += 1;
-            if events_this_tick >= MAX_EVENTS_PER_TICK {
-                break;
-            }
-            next_ev = next_event_filtered(&mut gilrs, None);
-        }
+        drain_gilrs_events(&mut gilrs, &mut session, &mut dirty_ids, wait_timeout);
 
         drain_server_packets(
             server_addr,
@@ -1047,23 +1175,7 @@ fn run_client_gilrs(
             session.disconnect_pad(key);
         }
 
-        for (&key, pad) in session.tracked.iter_mut() {
-            let LocalPadKey::Gilrs(gid) = key;
-            let is_dirty = dirty_ids.contains(&gid) || pad.pending_analog;
-            let needs_keepalive = now.duration_since(pad.last_sent) >= KEEPALIVE_INTERVAL;
-            if !is_dirty && !needs_keepalive {
-                continue;
-            }
-            let new_state = read_gamepad_state(&gilrs.gamepad(gid));
-            send_pad_state(
-                session.socket,
-                pad,
-                &mut session.last_seq_by_net_id,
-                session.verbose,
-                new_state,
-                now,
-            );
-        }
+        flush_gilrs_pads(&gilrs, &mut session, &dirty_ids, now);
 
         heartbeat.reset_if_idle(&mut session);
     }

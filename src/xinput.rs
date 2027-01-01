@@ -48,21 +48,51 @@ pub struct RawXInputGamepad {
 pub fn map_xinput_gamepad(g: RawXInputGamepad) -> GamepadState {
     let wb = g.buttons;
     let mut buttons = 0u16;
-    if wb & XINPUT_DPAD_UP != 0 { buttons |= BTN_DPAD_UP; }
-    if wb & XINPUT_DPAD_DOWN != 0 { buttons |= BTN_DPAD_DOWN; }
-    if wb & XINPUT_DPAD_LEFT != 0 { buttons |= BTN_DPAD_LEFT; }
-    if wb & XINPUT_DPAD_RIGHT != 0 { buttons |= BTN_DPAD_RIGHT; }
-    if wb & XINPUT_START != 0 { buttons |= BTN_START; }
-    if wb & XINPUT_BACK != 0 { buttons |= BTN_BACK; }
-    if wb & XINPUT_LS != 0 { buttons |= BTN_LS; }
-    if wb & XINPUT_RS != 0 { buttons |= BTN_RS; }
-    if wb & XINPUT_LB != 0 { buttons |= BTN_LB; }
-    if wb & XINPUT_RB != 0 { buttons |= BTN_RB; }
-    if wb & XINPUT_GUIDE != 0 { buttons |= BTN_GUIDE; }
-    if wb & XINPUT_A != 0 { buttons |= BTN_A; }
-    if wb & XINPUT_B != 0 { buttons |= BTN_B; }
-    if wb & XINPUT_X != 0 { buttons |= BTN_X; }
-    if wb & XINPUT_Y != 0 { buttons |= BTN_Y; }
+    if wb & XINPUT_DPAD_UP != 0 {
+        buttons |= BTN_DPAD_UP;
+    }
+    if wb & XINPUT_DPAD_DOWN != 0 {
+        buttons |= BTN_DPAD_DOWN;
+    }
+    if wb & XINPUT_DPAD_LEFT != 0 {
+        buttons |= BTN_DPAD_LEFT;
+    }
+    if wb & XINPUT_DPAD_RIGHT != 0 {
+        buttons |= BTN_DPAD_RIGHT;
+    }
+    if wb & XINPUT_START != 0 {
+        buttons |= BTN_START;
+    }
+    if wb & XINPUT_BACK != 0 {
+        buttons |= BTN_BACK;
+    }
+    if wb & XINPUT_LS != 0 {
+        buttons |= BTN_LS;
+    }
+    if wb & XINPUT_RS != 0 {
+        buttons |= BTN_RS;
+    }
+    if wb & XINPUT_LB != 0 {
+        buttons |= BTN_LB;
+    }
+    if wb & XINPUT_RB != 0 {
+        buttons |= BTN_RB;
+    }
+    if wb & XINPUT_GUIDE != 0 {
+        buttons |= BTN_GUIDE;
+    }
+    if wb & XINPUT_A != 0 {
+        buttons |= BTN_A;
+    }
+    if wb & XINPUT_B != 0 {
+        buttons |= BTN_B;
+    }
+    if wb & XINPUT_X != 0 {
+        buttons |= BTN_X;
+    }
+    if wb & XINPUT_Y != 0 {
+        buttons |= BTN_Y;
+    }
 
     GamepadState {
         buttons,
@@ -211,40 +241,52 @@ mod win {
                     continue;
                 }
 
-                let mut state = XINPUT_STATE::default();
-                let res = unsafe {
-                    match self.get_state_ex {
-                        Some(f) => f(slot as u32, &mut state),
-                        None => XInputGetState(slot as u32, &mut state),
-                    }
-                };
-
+                let (res, state) = self.query_slot(slot);
                 if res == ERROR_SUCCESS.0 {
-                    self.connected[slot] = true;
-                    if self.last_packet_number[slot] != Some(state.dwPacketNumber) {
-                        let g = state.Gamepad;
-                        self.last_state[slot] = map_xinput_gamepad(RawXInputGamepad {
-                            buttons: g.wButtons.0,
-                            left_trigger: g.bLeftTrigger,
-                            right_trigger: g.bRightTrigger,
-                            thumb_lx: g.sThumbLX,
-                            thumb_ly: g.sThumbLY,
-                            thumb_rx: g.sThumbRX,
-                            thumb_ry: g.sThumbRY,
-                        });
-                        self.last_packet_number[slot] = Some(state.dwPacketNumber);
-                    }
-                    *result = SlotPoll::Connected(self.last_state[slot]);
+                    *result = self.on_slot_connected(slot, &state);
                 } else if self.connected[slot] {
-                    self.connected[slot] = false;
-                    self.last_packet_number[slot] = None;
-                    self.last_state[slot] = GamepadState::default();
-                    self.rumble_timers[slot].clear();
-                    *result = SlotPoll::Disconnected;
+                    *result = self.on_slot_disconnected(slot);
                 }
             }
 
             out
+        }
+
+        fn query_slot(&self, slot: usize) -> (u32, XINPUT_STATE) {
+            let mut state = XINPUT_STATE::default();
+            let res = unsafe {
+                match self.get_state_ex {
+                    Some(f) => f(slot as u32, &mut state),
+                    None => XInputGetState(slot as u32, &mut state),
+                }
+            };
+            (res, state)
+        }
+
+        fn on_slot_connected(&mut self, slot: usize, state: &XINPUT_STATE) -> SlotPoll {
+            self.connected[slot] = true;
+            if self.last_packet_number[slot] != Some(state.dwPacketNumber) {
+                let g = state.Gamepad;
+                self.last_state[slot] = map_xinput_gamepad(RawXInputGamepad {
+                    buttons: g.wButtons.0,
+                    left_trigger: g.bLeftTrigger,
+                    right_trigger: g.bRightTrigger,
+                    thumb_lx: g.sThumbLX,
+                    thumb_ly: g.sThumbLY,
+                    thumb_rx: g.sThumbRX,
+                    thumb_ry: g.sThumbRY,
+                });
+                self.last_packet_number[slot] = Some(state.dwPacketNumber);
+            }
+            SlotPoll::Connected(self.last_state[slot])
+        }
+
+        fn on_slot_disconnected(&mut self, slot: usize) -> SlotPoll {
+            self.connected[slot] = false;
+            self.last_packet_number[slot] = None;
+            self.last_state[slot] = GamepadState::default();
+            self.rumble_timers[slot].clear();
+            SlotPoll::Disconnected
         }
 
         pub fn set_rumble(&mut self, slot: u8, rumble: RumbleState, now: Instant) {

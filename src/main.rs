@@ -160,8 +160,7 @@ fn read_single_key() -> io::Result<Option<(KeyCode, KeyModifiers)>> {
 }
 
 fn is_ctrl_c(code: KeyCode, mods: KeyModifiers) -> bool {
-    matches!(code, KeyCode::Char('c') | KeyCode::Char('C'))
-        && mods.contains(KeyModifiers::CONTROL)
+    matches!(code, KeyCode::Char('c') | KeyCode::Char('C')) && mods.contains(KeyModifiers::CONTROL)
 }
 
 fn wait_for_exit_key() {
@@ -220,22 +219,32 @@ fn parse_host_addr(host: &str, default_port: u16) -> io::Result<SocketAddr> {
     reject_port_zero(addr)
 }
 
+/// Blocks until a key press arrives. Ctrl+C is reported as `KeyCode::Esc` so callers only
+/// need to handle a single "cancel" key.
+fn wait_for_key() -> io::Result<KeyCode> {
+    loop {
+        let Some((code, mods)) = read_single_key()? else {
+            continue;
+        };
+        return Ok(if is_ctrl_c(code, mods) {
+            KeyCode::Esc
+        } else {
+            code
+        });
+    }
+}
+
 fn prompt_mode() -> io::Result<Option<Mode>> {
     log_info(&format!("=== padwarp v{} ===", env!("CARGO_PKG_VERSION")));
     log_info("Select mode: [S] Server (host PC)  |  [C] Client (controllers PC)  |  [Q] Quit");
 
     let _guard = RawModeGuard::enter()?;
     loop {
-        if let Some((code, mods)) = read_single_key()? {
-            if is_ctrl_c(code, mods) {
-                return Ok(None);
-            }
-            match code {
-                KeyCode::Char('s') | KeyCode::Char('S') => return Ok(Some(Mode::Server)),
-                KeyCode::Char('c') | KeyCode::Char('C') => return Ok(Some(Mode::Client)),
-                KeyCode::Char('q') | KeyCode::Char('Q') | KeyCode::Esc => return Ok(None),
-                _ => {}
-            }
+        match wait_for_key()? {
+            KeyCode::Char('s' | 'S') => return Ok(Some(Mode::Server)),
+            KeyCode::Char('c' | 'C') => return Ok(Some(Mode::Client)),
+            KeyCode::Char('q' | 'Q') | KeyCode::Esc => return Ok(None),
+            _ => {}
         }
     }
 }
@@ -268,33 +277,64 @@ enum DiscoveryChoice {
     Quit,
 }
 
+/// Maps a key to a discovery decision. Digits `1..=server_count` select a server;
+/// `R`/`M`/`Q`/`Esc` map to the rest. Returns `None` for unrecognised keys.
+fn choice_for_key(code: KeyCode, server_count: usize) -> Option<DiscoveryChoice> {
+    match code {
+        KeyCode::Char('r' | 'R') => Some(DiscoveryChoice::Retry),
+        KeyCode::Char('m' | 'M') => Some(DiscoveryChoice::Manual),
+        KeyCode::Char('q' | 'Q') | KeyCode::Esc => Some(DiscoveryChoice::Quit),
+        KeyCode::Char(c) => c
+            .to_digit(10)
+            .map(|n| n as usize)
+            .filter(|n| (1..=server_count).contains(n))
+            .map(|n| DiscoveryChoice::Server(n - 1)),
+        _ => None,
+    }
+}
+
 /// Blocks until the user presses a recognised discovery key.
-/// Digits `1..=server_count` select a server; `R`/`M`/`Q`/`Esc`/`Ctrl+C` map to the rest.
 fn read_discovery_choice(server_count: usize) -> io::Result<DiscoveryChoice> {
     let _guard = RawModeGuard::enter()?;
     loop {
-        let Some((code, mods)) = read_single_key()? else {
-            continue;
-        };
-        if is_ctrl_c(code, mods) {
-            return Ok(DiscoveryChoice::Quit);
-        }
-        match code {
-            KeyCode::Char('r' | 'R') => return Ok(DiscoveryChoice::Retry),
-            KeyCode::Char('m' | 'M') => return Ok(DiscoveryChoice::Manual),
-            KeyCode::Char('q' | 'Q') | KeyCode::Esc => return Ok(DiscoveryChoice::Quit),
-            KeyCode::Char(c) => {
-                let selected = c
-                    .to_digit(10)
-                    .map(|n| n as usize)
-                    .filter(|n| (1..=server_count).contains(n));
-                if let Some(num) = selected {
-                    return Ok(DiscoveryChoice::Server(num - 1));
-                }
-            }
-            _ => {}
+        if let Some(choice) = choice_for_key(wait_for_key()?, server_count) {
+            return Ok(choice);
         }
     }
+}
+
+fn log_discovery_prompt(servers: &[client::DiscoveredServer]) {
+    if servers.is_empty() {
+        log_info("[DISCOVER] No servers found. [R] Retry  |  [M] Manual IP  |  [Q] Quit");
+        return;
+    }
+    log_info(
+        "[DISCOVER] Multiple servers found. Press a number to connect | [R] Retry | [M] Manual IP | [Q] Quit",
+    );
+    for (idx, s) in servers.iter().enumerate() {
+        log_info(&format!("  [{}] {} ({})", idx + 1, s.hostname, s.addr));
+    }
+}
+
+/// Outcome of one discovery round.
+enum DiscoveryStep {
+    /// Discovery finished: `Some(addr)` to connect, `None` to quit.
+    Done(Option<SocketAddr>),
+    Retry,
+}
+
+fn apply_discovery_choice(
+    choice: DiscoveryChoice,
+    servers: &[client::DiscoveredServer],
+    port: u16,
+) -> io::Result<DiscoveryStep> {
+    Ok(match choice {
+        DiscoveryChoice::Server(idx) => DiscoveryStep::Done(Some(servers[idx].addr)),
+        DiscoveryChoice::Retry => DiscoveryStep::Retry,
+        DiscoveryChoice::Manual => prompt_manual_ip(port)?
+            .map_or(DiscoveryStep::Retry, |addr| DiscoveryStep::Done(Some(addr))),
+        DiscoveryChoice::Quit => DiscoveryStep::Done(None),
+    })
 }
 
 fn resolve_server(host: Option<String>, port: u16) -> io::Result<Option<SocketAddr>> {
@@ -314,54 +354,55 @@ fn resolve_server(host: Option<String>, port: u16) -> io::Result<Option<SocketAd
             return Ok(Some(only.addr));
         }
 
-        if servers.is_empty() {
-            log_info("[DISCOVER] No servers found. [R] Retry  |  [M] Manual IP  |  [Q] Quit");
-        } else {
-            log_info(
-                "[DISCOVER] Multiple servers found. Press a number to connect | [R] Retry | [M] Manual IP | [Q] Quit",
-            );
-            for (idx, s) in servers.iter().enumerate() {
-                log_info(&format!("  [{}] {} ({})", idx + 1, s.hostname, s.addr));
-            }
-        }
-
-        match read_discovery_choice(servers.len())? {
-            DiscoveryChoice::Server(idx) => return Ok(Some(servers[idx].addr)),
-            DiscoveryChoice::Retry => {}
-            DiscoveryChoice::Manual => {
-                if let Some(addr) = prompt_manual_ip(port)? {
-                    return Ok(Some(addr));
-                }
-            }
-            DiscoveryChoice::Quit => return Ok(None),
+        log_discovery_prompt(&servers);
+        let choice = read_discovery_choice(servers.len())?;
+        if let DiscoveryStep::Done(result) = apply_discovery_choice(choice, &servers, port)? {
+            return Ok(result);
         }
     }
 }
 
-fn spawn_key_listener(running: Arc<AtomicBool>, verbose: Arc<AtomicBool>) -> thread::JoinHandle<()> {
+/// Handles one key press in the background listener. Returns `false` when the listener
+/// should stop (quit requested).
+fn handle_listener_key(
+    code: KeyCode,
+    mods: KeyModifiers,
+    running: &AtomicBool,
+    verbose: &AtomicBool,
+) -> bool {
+    if is_ctrl_c(code, mods) {
+        running.store(false, Ordering::Relaxed);
+        return false;
+    }
+    match code {
+        KeyCode::Char('v' | 'V') => {
+            let prev = verbose.fetch_xor(true, Ordering::Relaxed);
+            let state_str = if prev { "OFF" } else { "ON" };
+            log_info(&format!("[LOG] Verbose mode: {state_str}"));
+            true
+        }
+        KeyCode::Char('q' | 'Q') | KeyCode::Esc => {
+            running.store(false, Ordering::Relaxed);
+            false
+        }
+        _ => true,
+    }
+}
+
+fn spawn_key_listener(
+    running: Arc<AtomicBool>,
+    verbose: Arc<AtomicBool>,
+) -> thread::JoinHandle<()> {
     thread::spawn(move || {
         while running.load(Ordering::Relaxed) {
-            match read_single_key() {
-                Ok(Some((code, mods))) => {
-                    if is_ctrl_c(code, mods) {
-                        running.store(false, Ordering::Relaxed);
-                        break;
-                    }
-                    match code {
-                        KeyCode::Char('v') | KeyCode::Char('V') => {
-                            let prev = verbose.fetch_xor(true, Ordering::Relaxed);
-                            let state_str = if !prev { "ON" } else { "OFF" };
-                            log_info(&format!("[LOG] Verbose mode: {state_str}"));
-                        }
-                        KeyCode::Char('q') | KeyCode::Char('Q') | KeyCode::Esc => {
-                            running.store(false, Ordering::Relaxed);
-                            break;
-                        }
-                        _ => {}
-                    }
-                }
-                Ok(None) => {}
-                Err(_) => break,
+            let Ok(key) = read_single_key() else {
+                break;
+            };
+            let Some((code, mods)) = key else {
+                continue;
+            };
+            if !handle_listener_key(code, mods, &running, &verbose) {
+                break;
             }
         }
     })
@@ -374,6 +415,43 @@ fn install_signal_handler(running: &Arc<AtomicBool>) {
     let _ = ctrlc::set_handler(move || {
         signal_running.store(false, Ordering::Relaxed);
     });
+}
+
+/// Runs `run` with signal handling, a high-resolution timer (Windows), raw-mode key
+/// listening, and orderly shutdown of the key-listener thread afterwards.
+fn run_streaming(
+    running: &Arc<AtomicBool>,
+    verbose: &Arc<AtomicBool>,
+    run: impl FnOnce() -> Result<(), Box<dyn std::error::Error>>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    install_signal_handler(running);
+    #[cfg(target_os = "windows")]
+    let _timer_guard = HighResTimerGuard::acquire();
+    let raw_guard = RawModeGuard::enter().ok();
+    let key_handle = raw_guard
+        .as_ref()
+        .map(|_| spawn_key_listener(Arc::clone(running), Arc::clone(verbose)));
+    let res = run();
+    running.store(false, Ordering::Relaxed);
+    if let Some(handle) = key_handle {
+        let _ = handle.join();
+    }
+    drop(raw_guard);
+    res
+}
+
+fn run_client_mode(
+    host: Option<String>,
+    port: u16,
+    running: &Arc<AtomicBool>,
+    verbose: &Arc<AtomicBool>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let Some(addr) = resolve_server(host, port)? else {
+        return Ok(());
+    };
+    run_streaming(running, verbose, || {
+        client::run_client(addr, Arc::clone(running), Arc::clone(verbose))
+    })
 }
 
 fn main() {
@@ -409,47 +487,15 @@ fn main() {
     let verbose = Arc::new(AtomicBool::new(cli.verbose));
 
     let result = match mode {
-        Mode::Server => {
-            install_signal_handler(&running);
-            #[cfg(target_os = "windows")]
-            let _timer_guard = HighResTimerGuard::acquire();
-            let raw_guard = RawModeGuard::enter().ok();
-            let key_handle = raw_guard
-                .as_ref()
-                .map(|_| spawn_key_listener(Arc::clone(&running), Arc::clone(&verbose)));
-            let res = server::run_server(
+        Mode::Server => run_streaming(&running, &verbose, || {
+            server::run_server(
                 cli.bind.unwrap_or(Ipv4Addr::UNSPECIFIED),
                 cli.port,
                 Arc::clone(&running),
                 Arc::clone(&verbose),
-            );
-            running.store(false, Ordering::Relaxed);
-            if let Some(handle) = key_handle {
-                let _ = handle.join();
-            }
-            drop(raw_guard);
-            res
-        }
-        Mode::Client => match resolve_server(cli.host, cli.port) {
-            Ok(Some(addr)) => {
-                install_signal_handler(&running);
-                #[cfg(target_os = "windows")]
-                let _timer_guard = HighResTimerGuard::acquire();
-                let raw_guard = RawModeGuard::enter().ok();
-                let key_handle = raw_guard
-                    .as_ref()
-                    .map(|_| spawn_key_listener(Arc::clone(&running), Arc::clone(&verbose)));
-                let res = client::run_client(addr, Arc::clone(&running), Arc::clone(&verbose));
-                running.store(false, Ordering::Relaxed);
-                if let Some(handle) = key_handle {
-                    let _ = handle.join();
-                }
-                drop(raw_guard);
-                res
-            }
-            Ok(None) => Ok(()),
-            Err(e) => Err(e.into()),
-        },
+            )
+        }),
+        Mode::Client => run_client_mode(cli.host, cli.port, &running, &verbose),
     };
 
     if let Err(e) = result {

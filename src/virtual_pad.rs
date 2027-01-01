@@ -107,29 +107,22 @@ mod ff_state {
                     delay_ms,
                 },
             );
-            if let Some(act) = self.active.get_mut(&id) {
-                if length_ms == 0 {
-                    act.end_at = None;
-                } else {
-                    let total_ms = u64::from(length_ms).saturating_mul(act.repeats);
-                    act.end_at = act
-                        .start_at
-                        .max(now)
-                        .checked_add(Duration::from_millis(total_ms));
-                }
-                self.recompute(now)
-            } else {
+            let act = self.active.get_mut(&id)?;
+            act.end_at = if length_ms == 0 {
                 None
-            }
+            } else {
+                let total_ms = u64::from(length_ms).saturating_mul(act.repeats);
+                act.start_at
+                    .max(now)
+                    .checked_add(Duration::from_millis(total_ms))
+            };
+            self.recompute(now)
         }
 
         pub fn on_erase(&mut self, id: i16, now: Instant) -> Option<RumbleState> {
             self.effects.remove(&id);
-            if self.active.remove(&id).is_some() {
-                self.recompute(now)
-            } else {
-                None
-            }
+            self.active.remove(&id)?;
+            self.recompute(now)
         }
 
         pub fn on_ff_event(&mut self, code: u16, value: i32, now: Instant) -> Option<RumbleState> {
@@ -142,32 +135,38 @@ mod ff_state {
                 _ => {
                     let id = code as i16;
                     if value > 0 {
-                        if let Some(&spec) = self.effects.get(&id) {
-                            let repeats = value as u64;
-                            let start_at = now
-                                .checked_add(Duration::from_millis(u64::from(spec.delay_ms)))
-                                .unwrap_or(now);
-                            let end_at = if spec.length_ms == 0 {
-                                None
-                            } else {
-                                let total_ms = u64::from(spec.length_ms).saturating_mul(repeats);
-                                start_at.checked_add(Duration::from_millis(total_ms))
-                            };
-                            self.active.insert(
-                                id,
-                                ActiveEffect {
-                                    start_at,
-                                    end_at,
-                                    repeats,
-                                },
-                            );
-                        }
+                        self.start_effect(id, value as u64, now);
                     } else {
                         self.active.remove(&id);
                     }
                     self.recompute(now)
                 }
             }
+        }
+
+        /// Schedules an uploaded effect to play `repeats` times starting after its delay.
+        /// Unknown effect ids are ignored.
+        fn start_effect(&mut self, id: i16, repeats: u64, now: Instant) {
+            let Some(&spec) = self.effects.get(&id) else {
+                return;
+            };
+            let start_at = now
+                .checked_add(Duration::from_millis(u64::from(spec.delay_ms)))
+                .unwrap_or(now);
+            let end_at = if spec.length_ms == 0 {
+                None
+            } else {
+                let total_ms = u64::from(spec.length_ms).saturating_mul(repeats);
+                start_at.checked_add(Duration::from_millis(total_ms))
+            };
+            self.active.insert(
+                id,
+                ActiveEffect {
+                    start_at,
+                    end_at,
+                    repeats,
+                },
+            );
         }
 
         /// Advances time-based effect windows so finite effects stop and delayed effects start
@@ -177,7 +176,8 @@ mod ff_state {
         }
 
         fn recompute(&mut self, now: Instant) -> Option<RumbleState> {
-            self.active.retain(|_, act| act.end_at.is_none_or(|end| now < end));
+            self.active
+                .retain(|_, act| act.end_at.is_none_or(|end| now < end));
 
             let mut max_strong = 0u16;
             let mut max_weak = 0u16;
@@ -375,31 +375,38 @@ mod backend {
             let mut latest: Option<RumbleState> = None;
 
             for _ in 0..8 {
-                // WouldBlock (no more events) and real errors both end this poll cycle.
-                let Ok(events) = self.device.fetch_events() else {
+                let Some(batch_latest) = self.poll_ff_batch(now) else {
                     break;
                 };
-                let pending: Vec<_> = events.collect();
-                if pending.is_empty() {
-                    break;
-                }
-                for ev in pending {
-                    if let Some(rumble) = self.handle_ff_event(ev, now) {
-                        latest = Some(rumble);
-                    }
-                }
+                latest = batch_latest.or(latest);
             }
 
-            if let Some(rumble) = self.ff.tick(now) {
-                latest = Some(rumble);
-            }
+            self.ff.tick(now).or(latest)
+        }
 
-            latest
+        /// Reads and applies one batch of pending kernel FF events. Returns `None` when no
+        /// events were available (or reading failed), otherwise the newest rumble change in
+        /// the batch, if any.
+        fn poll_ff_batch(&mut self, now: Instant) -> Option<Option<RumbleState>> {
+            // WouldBlock (no more events) and real errors both end the poll cycle.
+            let pending: Vec<_> = self.device.fetch_events().ok()?.collect();
+            if pending.is_empty() {
+                return None;
+            }
+            let mut latest = None;
+            for ev in pending {
+                latest = self.handle_ff_event(ev, now).or(latest);
+            }
+            Some(latest)
         }
 
         /// Applies a single kernel force-feedback event (upload, erase, or play/gain),
         /// returning the new rumble state if it changed.
-        fn handle_ff_event(&mut self, ev: evdev::uinput::UInputEvent, now: Instant) -> Option<RumbleState> {
+        fn handle_ff_event(
+            &mut self,
+            ev: evdev::uinput::UInputEvent,
+            now: Instant,
+        ) -> Option<RumbleState> {
             match ev.kind() {
                 InputEventKind::UInput(code) if code == UInputEventType::UI_FF_UPLOAD.0 => {
                     let upload = self.device.process_ff_upload(ev).ok()?;
@@ -477,7 +484,11 @@ mod backend {
             let target = match pending.wait_for_ready_timeout(READY_WAIT_TIMEOUT) {
                 Ok(ready) => ready,
                 Err(ClientError::ReadyTimeout { .. }) => pending.assume_ready(),
-                Err(e) => return Err(PadError::new(format!("ViGEmBus wait_for_ready failed: {e}"))),
+                Err(e) => {
+                    return Err(PadError::new(format!(
+                        "ViGEmBus wait_for_ready failed: {e}"
+                    )));
+                }
             };
 
             let notifications = target.register_notification().ok();
@@ -500,21 +511,51 @@ mod backend {
         pub fn update(&mut self, s: GamepadState) -> Result<(), PadError> {
             let mut buttons = X360Button::empty();
             let b = s.buttons;
-            if b & BTN_DPAD_UP != 0 { buttons |= X360Button::DPAD_UP; }
-            if b & BTN_DPAD_DOWN != 0 { buttons |= X360Button::DPAD_DOWN; }
-            if b & BTN_DPAD_LEFT != 0 { buttons |= X360Button::DPAD_LEFT; }
-            if b & BTN_DPAD_RIGHT != 0 { buttons |= X360Button::DPAD_RIGHT; }
-            if b & BTN_START != 0 { buttons |= X360Button::START; }
-            if b & BTN_BACK != 0 { buttons |= X360Button::BACK; }
-            if b & BTN_LS != 0 { buttons |= X360Button::LEFT_THUMB; }
-            if b & BTN_RS != 0 { buttons |= X360Button::RIGHT_THUMB; }
-            if b & BTN_LB != 0 { buttons |= X360Button::LEFT_SHOULDER; }
-            if b & BTN_RB != 0 { buttons |= X360Button::RIGHT_SHOULDER; }
-            if b & BTN_GUIDE != 0 { buttons |= X360Button::GUIDE; }
-            if b & BTN_A != 0 { buttons |= X360Button::A; }
-            if b & BTN_B != 0 { buttons |= X360Button::B; }
-            if b & BTN_X != 0 { buttons |= X360Button::X; }
-            if b & BTN_Y != 0 { buttons |= X360Button::Y; }
+            if b & BTN_DPAD_UP != 0 {
+                buttons |= X360Button::DPAD_UP;
+            }
+            if b & BTN_DPAD_DOWN != 0 {
+                buttons |= X360Button::DPAD_DOWN;
+            }
+            if b & BTN_DPAD_LEFT != 0 {
+                buttons |= X360Button::DPAD_LEFT;
+            }
+            if b & BTN_DPAD_RIGHT != 0 {
+                buttons |= X360Button::DPAD_RIGHT;
+            }
+            if b & BTN_START != 0 {
+                buttons |= X360Button::START;
+            }
+            if b & BTN_BACK != 0 {
+                buttons |= X360Button::BACK;
+            }
+            if b & BTN_LS != 0 {
+                buttons |= X360Button::LEFT_THUMB;
+            }
+            if b & BTN_RS != 0 {
+                buttons |= X360Button::RIGHT_THUMB;
+            }
+            if b & BTN_LB != 0 {
+                buttons |= X360Button::LEFT_SHOULDER;
+            }
+            if b & BTN_RB != 0 {
+                buttons |= X360Button::RIGHT_SHOULDER;
+            }
+            if b & BTN_GUIDE != 0 {
+                buttons |= X360Button::GUIDE;
+            }
+            if b & BTN_A != 0 {
+                buttons |= X360Button::A;
+            }
+            if b & BTN_B != 0 {
+                buttons |= X360Button::B;
+            }
+            if b & BTN_X != 0 {
+                buttons |= X360Button::X;
+            }
+            if b & BTN_Y != 0 {
+                buttons |= X360Button::Y;
+            }
 
             let report = X360Report {
                 buttons,
@@ -556,8 +597,8 @@ pub use backend::{VirtualPad, VirtualPadBus};
 
 #[cfg(test)]
 mod tests {
-    use super::ff_state::{FF_AUTOCENTER_CODE, FF_GAIN_CODE, LinuxFfState, scale_ff_magnitude};
     use super::RumbleState;
+    use super::ff_state::{FF_AUTOCENTER_CODE, FF_GAIN_CODE, LinuxFfState, scale_ff_magnitude};
     use std::time::{Duration, Instant};
 
     #[test]
@@ -747,7 +788,10 @@ mod tests {
             })
         );
         // Live-update active infinite effect to finite 100 ms duration at t0 + 50 ms.
-        assert_eq!(ff.on_upload(0, u16::MAX, 0, 100, 0, t0 + Duration::from_millis(50)), None);
+        assert_eq!(
+            ff.on_upload(0, u16::MAX, 0, 100, 0, t0 + Duration::from_millis(50)),
+            None
+        );
         assert_eq!(ff.tick(t0 + Duration::from_millis(149)), None);
         assert_eq!(
             ff.tick(t0 + Duration::from_millis(150)),

@@ -458,6 +458,24 @@ impl Server {
         ));
     }
 
+    /// Polls at 2 ms only while at least one pad is active so idle servers sleep 25x longer.
+    /// Returns the timeout mode now in effect (unchanged if the socket call fails).
+    fn adjust_read_timeout(&self, fast_read_timeout: bool) -> bool {
+        let want_fast = !self.pads.is_empty();
+        if want_fast == fast_read_timeout {
+            return fast_read_timeout;
+        }
+        let timeout = if want_fast {
+            RUMBLE_POLL_INTERVAL
+        } else {
+            IDLE_READ_TIMEOUT
+        };
+        match self.socket.set_read_timeout(Some(timeout)) {
+            Ok(()) => want_fast,
+            Err(_) => fast_read_timeout,
+        }
+    }
+
     fn forward_rumble(&mut self, now: Instant) {
         for (&key, active) in &mut self.pads {
             forward_pad_rumble(&self.socket, &self.verbose, key, active, now);
@@ -555,18 +573,7 @@ pub fn run_server(
             server.cleanup(now);
         }
 
-        // Poll at 2 ms only while at least one pad is active so idle servers sleep 25x longer.
-        let want_fast_timeout = !server.pads.is_empty();
-        if want_fast_timeout != fast_read_timeout {
-            let timeout = if want_fast_timeout {
-                RUMBLE_POLL_INTERVAL
-            } else {
-                IDLE_READ_TIMEOUT
-            };
-            if server.socket.set_read_timeout(Some(timeout)).is_ok() {
-                fast_read_timeout = want_fast_timeout;
-            }
-        }
+        fast_read_timeout = server.adjust_read_timeout(fast_read_timeout);
     }
 
     if !server.pads.is_empty() {
