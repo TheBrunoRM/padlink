@@ -1,6 +1,7 @@
 mod client;
 #[cfg(any(target_os = "windows", test))]
 mod dinput;
+mod imu;
 mod log;
 mod protocol;
 mod server;
@@ -12,7 +13,7 @@ use clap::Parser;
 use crossterm::event::{self, Event as KeyEventWrapper, KeyCode, KeyEventKind, KeyModifiers};
 use crossterm::terminal::{disable_raw_mode, enable_raw_mode};
 use log::log_info;
-use protocol::DEFAULT_PORT;
+use protocol::{DEFAULT_PORT, EmulationMode};
 use std::io::{self, IsTerminal, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, ToSocketAddrs};
 use std::sync::Arc;
@@ -57,6 +58,10 @@ struct Cli {
     /// Start with verbose packet logging enabled (can also toggle live with [V])
     #[arg(short = 'v', long = "verbose")]
     verbose: bool,
+
+    /// Emulate DualShock 4 controllers with gyroscope/accelerometer instead of Xbox 360 (can also toggle live with [M])
+    #[arg(long = "ds4", conflicts_with_all = ["server", "bind"])]
+    ds4: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -233,15 +238,23 @@ fn wait_for_key() -> io::Result<KeyCode> {
     }
 }
 
-fn prompt_mode() -> io::Result<Option<Mode>> {
+fn prompt_mode(mut emulation: EmulationMode) -> io::Result<Option<(Mode, EmulationMode)>> {
     log_info(&format!("=== padwarp v{} ===", env!("CARGO_PKG_VERSION")));
-    log_info("Select mode: [S] Server (host PC)  |  [C] Client (controllers PC)  |  [Q] Quit");
+    log_info(&format!(
+        "Client emulation mode: {}  (press [M] to toggle Xbox 360 / DualShock 4)",
+        emulation.label()
+    ));
+    log_info("Select mode: [S] Server (host PC)  |  [C] Client (controllers PC)  |  [M] Pad Mode  |  [Q] Quit");
 
     let _guard = RawModeGuard::enter()?;
     loop {
         match wait_for_key()? {
-            KeyCode::Char('s' | 'S') => return Ok(Some(Mode::Server)),
-            KeyCode::Char('c' | 'C') => return Ok(Some(Mode::Client)),
+            KeyCode::Char('s' | 'S') => return Ok(Some((Mode::Server, emulation))),
+            KeyCode::Char('c' | 'C') => return Ok(Some((Mode::Client, emulation))),
+            KeyCode::Char('m' | 'M') => {
+                emulation = emulation.toggle();
+                log_info(&format!("[MODE] Client emulation mode: {}", emulation.label()));
+            }
             KeyCode::Char('q' | 'Q') | KeyCode::Esc => return Ok(None),
             _ => {}
         }
@@ -375,6 +388,7 @@ fn handle_listener_key(
     mods: KeyModifiers,
     running: &AtomicBool,
     verbose: &AtomicBool,
+    ds4_mode: Option<&AtomicBool>,
 ) -> bool {
     if is_ctrl_c(code, mods) {
         running.store(false, Ordering::Relaxed);
@@ -387,6 +401,14 @@ fn handle_listener_key(
             log_info(&format!("[LOG] Verbose mode: {state_str}"));
             true
         }
+        KeyCode::Char('m' | 'M') => {
+            if let Some(mode_flag) = ds4_mode {
+                let prev = mode_flag.fetch_xor(true, Ordering::Relaxed);
+                let next = EmulationMode::from_ds4_flag(!prev);
+                log_info(&format!("[MODE] Emulation mode: {}", next.label()));
+            }
+            true
+        }
         KeyCode::Char('q' | 'Q') | KeyCode::Esc => {
             running.store(false, Ordering::Relaxed);
             false
@@ -395,7 +417,11 @@ fn handle_listener_key(
     }
 }
 
-fn key_listener_loop(running: &AtomicBool, verbose: &AtomicBool) {
+fn key_listener_loop(
+    running: &AtomicBool,
+    verbose: &AtomicBool,
+    ds4_mode: Option<&AtomicBool>,
+) {
     while running.load(Ordering::Relaxed) {
         let Ok(key) = read_single_key() else {
             break;
@@ -403,7 +429,7 @@ fn key_listener_loop(running: &AtomicBool, verbose: &AtomicBool) {
         let Some((code, mods)) = key else {
             continue;
         };
-        if !handle_listener_key(code, mods, running, verbose) {
+        if !handle_listener_key(code, mods, running, verbose, ds4_mode) {
             break;
         }
     }
@@ -412,8 +438,9 @@ fn key_listener_loop(running: &AtomicBool, verbose: &AtomicBool) {
 fn spawn_key_listener(
     running: Arc<AtomicBool>,
     verbose: Arc<AtomicBool>,
+    ds4_mode: Option<Arc<AtomicBool>>,
 ) -> thread::JoinHandle<()> {
-    thread::spawn(move || key_listener_loop(&running, &verbose))
+    thread::spawn(move || key_listener_loop(&running, &verbose, ds4_mode.as_deref()))
 }
 
 /// Install Ctrl+C, SIGTERM, and Windows console [X] close handlers right before streaming
@@ -430,15 +457,20 @@ fn install_signal_handler(running: &Arc<AtomicBool>) {
 fn run_streaming(
     running: &Arc<AtomicBool>,
     verbose: &Arc<AtomicBool>,
+    ds4_mode: Option<&Arc<AtomicBool>>,
     run: impl FnOnce() -> Result<(), Box<dyn std::error::Error>>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     install_signal_handler(running);
     #[cfg(target_os = "windows")]
     let _timer_guard = HighResTimerGuard::acquire();
     let raw_guard = RawModeGuard::enter().ok();
-    let key_handle = raw_guard
-        .as_ref()
-        .map(|_| spawn_key_listener(Arc::clone(running), Arc::clone(verbose)));
+    let key_handle = raw_guard.as_ref().map(|_| {
+        spawn_key_listener(
+            Arc::clone(running),
+            Arc::clone(verbose),
+            ds4_mode.map(Arc::clone),
+        )
+    });
     let res = run();
     running.store(false, Ordering::Relaxed);
     if let Some(handle) = key_handle {
@@ -453,24 +485,31 @@ fn run_client_mode(
     port: u16,
     running: &Arc<AtomicBool>,
     verbose: &Arc<AtomicBool>,
+    ds4_mode: &Arc<AtomicBool>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let Some(addr) = resolve_server(host, port)? else {
         return Ok(());
     };
-    run_streaming(running, verbose, || {
-        client::run_client(addr, Arc::clone(running), Arc::clone(verbose))
+    run_streaming(running, verbose, Some(ds4_mode), || {
+        client::run_client(
+            addr,
+            Arc::clone(running),
+            Arc::clone(verbose),
+            Arc::clone(ds4_mode),
+        )
     })
 }
 
-fn resolve_mode(cli: &Cli) -> Option<Mode> {
+fn resolve_mode(cli: &Cli) -> Option<(Mode, EmulationMode)> {
+    let initial_emulation = EmulationMode::from_ds4_flag(cli.ds4);
     if cli.server || cli.bind.is_some() {
-        return Some(Mode::Server);
+        return Some((Mode::Server, EmulationMode::Xbox360));
     }
     if cli.client || cli.host.is_some() {
-        return Some(Mode::Client);
+        return Some((Mode::Client, initial_emulation));
     }
-    match prompt_mode() {
-        Ok(mode) => mode,
+    match prompt_mode(initial_emulation) {
+        Ok(selection) => selection,
         Err(e) => {
             eprintln!("Terminal error: {e}");
             std::process::exit(1);
@@ -492,15 +531,16 @@ fn main() {
     let interactive = !cli.server && !cli.client && cli.host.is_none() && cli.bind.is_none();
     INTERACTIVE_SESSION.store(interactive, Ordering::Relaxed);
 
-    let Some(mode) = resolve_mode(&cli) else {
+    let Some((mode, emulation)) = resolve_mode(&cli) else {
         return;
     };
 
     let running = Arc::new(AtomicBool::new(true));
     let verbose = Arc::new(AtomicBool::new(cli.verbose));
+    let ds4_mode = Arc::new(AtomicBool::new(emulation.is_ds4()));
 
     let result = match mode {
-        Mode::Server => run_streaming(&running, &verbose, || {
+        Mode::Server => run_streaming(&running, &verbose, None, || {
             server::run_server(
                 cli.bind.unwrap_or(Ipv4Addr::UNSPECIFIED),
                 cli.port,
@@ -508,7 +548,7 @@ fn main() {
                 Arc::clone(&verbose),
             )
         }),
-        Mode::Client => run_client_mode(cli.host, cli.port, &running, &verbose),
+        Mode::Client => run_client_mode(cli.host, cli.port, &running, &verbose, &ds4_mode),
     };
 
     if let Err(e) = result {
@@ -578,5 +618,28 @@ mod tests {
             .is_err()
         );
         assert!(Cli::try_parse_from(["padwarp", "--bind", "::1"]).is_err());
+    }
+
+    #[test]
+    fn cli_ds4_flag_works_with_client_host_and_interactive_but_not_server() {
+        let cli_default = Cli::try_parse_from(["padwarp"]).unwrap();
+        assert!(!cli_default.ds4);
+
+        let cli_interactive = Cli::try_parse_from(["padwarp", "--ds4"]).unwrap();
+        assert!(cli_interactive.ds4);
+        assert!(!cli_interactive.client);
+        assert!(!cli_interactive.server);
+
+        let cli_client = Cli::try_parse_from(["padwarp", "--client", "--ds4"]).unwrap();
+        assert!(cli_client.client);
+        assert!(cli_client.ds4);
+
+        let cli_host =
+            Cli::try_parse_from(["padwarp", "--host", "192.168.1.10", "--ds4"]).unwrap();
+        assert_eq!(cli_host.host.as_deref(), Some("192.168.1.10"));
+        assert!(cli_host.ds4);
+
+        assert!(Cli::try_parse_from(["padwarp", "--server", "--ds4"]).is_err());
+        assert!(Cli::try_parse_from(["padwarp", "--bind", "127.0.0.1", "--ds4"]).is_err());
     }
 }

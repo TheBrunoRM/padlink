@@ -13,6 +13,7 @@ categories = ["games", "network-programming", "command-line-utilities"]
 clap = { version = "4", features = ["derive"] }
 crossterm = "0.28"
 ctrlc = { version = "3.4", features = ["termination"] }
+hidapi = "2.6"
 hostname = "0.4"
 if-addrs = "0.16"
 
@@ -26,7 +27,7 @@ evdev = "0.12"
 libc = "0.2"
 
 [target.'cfg(target_os = "windows")'.dependencies]
-vigem-rust = { version = "0.2", default-features = false, features = ["x360"] }
+vigem-rust = { version = "0.2", default-features = false, features = ["x360", "ds4"] }
 windows = { version = "0.62", features = [
     "Win32_Devices_HumanInterfaceDevice",
     "Win32_Foundation",

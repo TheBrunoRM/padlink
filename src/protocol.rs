@@ -8,8 +8,10 @@ pub const MSG_STATE: u8 = 0x03;
 pub const MSG_DISCONNECT: u8 = 0x04;
 pub const MSG_RUMBLE: u8 = 0x05;
 pub const MSG_ACK: u8 = 0x06;
+pub const MSG_STATE_DS4: u8 = 0x07;
 
 pub const STATE_PACKET_LEN: usize = 20;
+pub const STATE_DS4_PACKET_LEN: usize = 32;
 pub const RUMBLE_PACKET_LEN: usize = 8;
 pub const ACK_PACKET_LEN: usize = 6;
 
@@ -29,6 +31,57 @@ pub const BTN_DPAD_UP: u16 = 1 << 11;
 pub const BTN_DPAD_DOWN: u16 = 1 << 12;
 pub const BTN_DPAD_LEFT: u16 = 1 << 13;
 pub const BTN_DPAD_RIGHT: u16 = 1 << 14;
+/// Extra DualShock 4 touchpad click bit (ignored in Xbox 360 mode).
+pub const BTN_TOUCHPAD: u16 = 1 << 15;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum EmulationMode {
+    #[default]
+    Xbox360,
+    DualShock4,
+}
+
+impl EmulationMode {
+    #[inline]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Xbox360 => "Xbox 360",
+            Self::DualShock4 => "DualShock 4",
+        }
+    }
+
+    #[inline]
+    pub const fn toggle(self) -> Self {
+        match self {
+            Self::Xbox360 => Self::DualShock4,
+            Self::DualShock4 => Self::Xbox360,
+        }
+    }
+
+    #[inline]
+    pub const fn from_ds4_flag(ds4: bool) -> Self {
+        if ds4 {
+            Self::DualShock4
+        } else {
+            Self::Xbox360
+        }
+    }
+
+    #[inline]
+    pub const fn is_ds4(self) -> bool {
+        matches!(self, Self::DualShock4)
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ImuState {
+    pub gyro_x: i16,
+    pub gyro_y: i16,
+    pub gyro_z: i16,
+    pub accel_x: i16,
+    pub accel_y: i16,
+    pub accel_z: i16,
+}
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct GamepadState {
@@ -59,6 +112,12 @@ pub enum Packet {
         controller_id: u8,
         seq: u16,
         state: GamepadState,
+    },
+    StateDs4 {
+        controller_id: u8,
+        seq: u16,
+        state: GamepadState,
+        imu: ImuState,
     },
     Disconnect {
         controller_id: u8,
@@ -120,7 +179,7 @@ impl Packet {
         buf
     }
 
-    /// Zero-allocation 20-byte encoding for the hot input path.
+    /// Zero-allocation 20-byte encoding for the hot input path (Xbox 360 mode).
     #[inline]
     pub fn encode_state(
         controller_id: u8,
@@ -139,6 +198,35 @@ impl Packet {
         buf[14..16].copy_from_slice(&state.ly.to_le_bytes());
         buf[16..18].copy_from_slice(&state.rx.to_le_bytes());
         buf[18..20].copy_from_slice(&state.ry.to_le_bytes());
+        buf
+    }
+
+    /// Zero-allocation 32-byte encoding for DualShock 4 mode (gamepad + 6-axis IMU).
+    #[inline]
+    pub fn encode_state_ds4(
+        controller_id: u8,
+        seq: u16,
+        state: GamepadState,
+        imu: ImuState,
+    ) -> [u8; STATE_DS4_PACKET_LEN] {
+        let mut buf = [0u8; STATE_DS4_PACKET_LEN];
+        buf[0..4].copy_from_slice(&MAGIC);
+        buf[4] = MSG_STATE_DS4;
+        buf[5] = controller_id;
+        buf[6..8].copy_from_slice(&seq.to_le_bytes());
+        buf[8..10].copy_from_slice(&state.buttons.to_le_bytes());
+        buf[10] = state.lt;
+        buf[11] = state.rt;
+        buf[12..14].copy_from_slice(&state.lx.to_le_bytes());
+        buf[14..16].copy_from_slice(&state.ly.to_le_bytes());
+        buf[16..18].copy_from_slice(&state.rx.to_le_bytes());
+        buf[18..20].copy_from_slice(&state.ry.to_le_bytes());
+        buf[20..22].copy_from_slice(&imu.gyro_x.to_le_bytes());
+        buf[22..24].copy_from_slice(&imu.gyro_y.to_le_bytes());
+        buf[24..26].copy_from_slice(&imu.gyro_z.to_le_bytes());
+        buf[26..28].copy_from_slice(&imu.accel_x.to_le_bytes());
+        buf[28..30].copy_from_slice(&imu.accel_y.to_le_bytes());
+        buf[30..32].copy_from_slice(&imu.accel_z.to_le_bytes());
         buf
     }
 
@@ -237,6 +325,34 @@ impl Packet {
         })
     }
 
+    fn decode_state_ds4(buf: &[u8]) -> Result<Self, DecodeError> {
+        let slice = buf.get(..STATE_DS4_PACKET_LEN).ok_or(DecodeError::Invalid)?;
+        let Ok(pkt) = <&[u8; STATE_DS4_PACKET_LEN]>::try_from(slice) else {
+            return Err(DecodeError::Invalid);
+        };
+        Ok(Self::StateDs4 {
+            controller_id: pkt[5],
+            seq: u16::from_le_bytes([pkt[6], pkt[7]]),
+            state: GamepadState {
+                buttons: u16::from_le_bytes([pkt[8], pkt[9]]),
+                lt: pkt[10],
+                rt: pkt[11],
+                lx: i16::from_le_bytes([pkt[12], pkt[13]]),
+                ly: i16::from_le_bytes([pkt[14], pkt[15]]),
+                rx: i16::from_le_bytes([pkt[16], pkt[17]]),
+                ry: i16::from_le_bytes([pkt[18], pkt[19]]),
+            },
+            imu: ImuState {
+                gyro_x: i16::from_le_bytes([pkt[20], pkt[21]]),
+                gyro_y: i16::from_le_bytes([pkt[22], pkt[23]]),
+                gyro_z: i16::from_le_bytes([pkt[24], pkt[25]]),
+                accel_x: i16::from_le_bytes([pkt[26], pkt[27]]),
+                accel_y: i16::from_le_bytes([pkt[28], pkt[29]]),
+                accel_z: i16::from_le_bytes([pkt[30], pkt[31]]),
+            },
+        })
+    }
+
     pub fn decode_checked(buf: &[u8]) -> Result<Self, DecodeError> {
         let header_slice = buf.get(..6).ok_or(DecodeError::Invalid)?;
         let Ok(header) = <&[u8; 6]>::try_from(header_slice) else {
@@ -249,6 +365,7 @@ impl Packet {
             MSG_DISCOVER => Self::check_version(header[5]).map(|()| Self::Discover),
             MSG_OFFER => Self::decode_offer(buf),
             MSG_STATE => Self::decode_state(buf),
+            MSG_STATE_DS4 => Self::decode_state_ds4(buf),
             MSG_DISCONNECT => Ok(Self::Disconnect {
                 controller_id: header[5],
             }),
@@ -373,6 +490,38 @@ mod tests {
     }
 
     #[test]
+    fn roundtrip_state_ds4_packet() {
+        let state = GamepadState {
+            buttons: BTN_A | BTN_GUIDE | BTN_TOUCHPAD | BTN_DPAD_LEFT,
+            lt: 64,
+            rt: 240,
+            lx: -12345,
+            ly: 23456,
+            rx: i16::MIN,
+            ry: i16::MAX,
+        };
+        let imu = ImuState {
+            gyro_x: -1024,
+            gyro_y: 2048,
+            gyro_z: -32768,
+            accel_x: 120,
+            accel_y: 8192,
+            accel_z: -4096,
+        };
+        let bytes = Packet::encode_state_ds4(3, 65530, state, imu);
+        assert_eq!(bytes.len(), STATE_DS4_PACKET_LEN);
+        assert_eq!(
+            Packet::decode(&bytes),
+            Some(Packet::StateDs4 {
+                controller_id: 3,
+                seq: 65530,
+                state,
+                imu,
+            })
+        );
+    }
+
+    #[test]
     fn rejects_invalid_packets() {
         assert_eq!(
             Packet::decode_checked(b"NOPE\x01\x01"),
@@ -392,6 +541,18 @@ mod tests {
         );
         assert_eq!(
             Packet::decode_checked(b"PWRP\x06"),
+            Err(DecodeError::Invalid)
+        );
+        assert_eq!(
+            Packet::decode_checked(b"PWRP\x07\x00\x01\x00"),
+            Err(DecodeError::Invalid)
+        );
+        // 31 bytes is 1 byte short of STATE_DS4_PACKET_LEN (32)
+        let mut short_ds4 = [0u8; STATE_DS4_PACKET_LEN - 1];
+        short_ds4[0..4].copy_from_slice(&MAGIC);
+        short_ds4[4] = MSG_STATE_DS4;
+        assert_eq!(
+            Packet::decode_checked(&short_ds4),
             Err(DecodeError::Invalid)
         );
     }

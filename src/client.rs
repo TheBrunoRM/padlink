@@ -63,7 +63,10 @@ struct TrackedPad {
     seq: u16,
     name: String,
     backend_tag: &'static str,
+    vid_pid: Option<(u16, u16)>,
     last_state: GamepadState,
+    last_imu: ImuState,
+    last_mode: EmulationMode,
     last_sent: Instant,
     pending_analog: bool,
     last_rumble: RumbleState,
@@ -71,9 +74,17 @@ struct TrackedPad {
     rumble_effect: Option<Effect>,
 }
 
+#[derive(Clone, Copy)]
+struct PadPollEntry {
+    key: LocalPadKey,
+    net_id: u8,
+    vid_pid: Option<(u16, u16)>,
+}
+
 struct PadMeta<'a> {
     name: String,
     backend_tag: &'static str,
+    vid_pid: Option<(u16, u16)>,
     detail: &'a str,
     verb: &'a str,
 }
@@ -99,7 +110,24 @@ impl<'a> ClientSession<'a> {
         }
     }
 
-    fn register_pad(&mut self, key: LocalPadKey, meta: PadMeta<'_>, state: GamepadState) {
+    fn vid_pid_ordinal_for_net_id(&self, net_id: u8, vid_pid: Option<(u16, u16)>) -> usize {
+        let Some(vp) = vid_pid else {
+            return 0;
+        };
+        self.tracked
+            .values()
+            .filter(|p| p.vid_pid == Some(vp) && p.net_id < net_id)
+            .count()
+    }
+
+    fn register_pad(
+        &mut self,
+        key: LocalPadKey,
+        meta: PadMeta<'_>,
+        state: GamepadState,
+        mode: EmulationMode,
+        imu: ImuState,
+    ) {
         if self.tracked.contains_key(&key) {
             return;
         }
@@ -113,12 +141,21 @@ impl<'a> ClientSession<'a> {
             }
             None => 1,
         };
-        let pkt = Packet::encode_state(net_id, seq, state);
-        self.tx_monitor.record_result(
-            self.socket.send(&pkt),
-            WARN_LOG_COOLDOWN,
-            "UDP state send error",
-        );
+        if mode.is_ds4() {
+            let pkt = Packet::encode_state_ds4(net_id, seq, state, imu);
+            self.tx_monitor.record_result(
+                self.socket.send(&pkt),
+                WARN_LOG_COOLDOWN,
+                "UDP state send error",
+            );
+        } else {
+            let pkt = Packet::encode_state(net_id, seq, state);
+            self.tx_monitor.record_result(
+                self.socket.send(&pkt),
+                WARN_LOG_COOLDOWN,
+                "UDP state send error",
+            );
+        }
         self.first_stream_at.get_or_insert_with(Instant::now);
         if meta.backend_tag.is_empty() {
             log_info(&format!(
@@ -138,7 +175,10 @@ impl<'a> ClientSession<'a> {
                 seq,
                 name: meta.name,
                 backend_tag: meta.backend_tag,
+                vid_pid: meta.vid_pid,
                 last_state: state,
+                last_imu: imu,
+                last_mode: mode,
                 last_sent: Instant::now(),
                 pending_analog: false,
                 last_rumble: RumbleState::default(),
@@ -183,22 +223,27 @@ impl<'a> ClientSession<'a> {
 
 /// Evaluates rate limiting / keepalive rules and sends a state packet in place
 /// without heap allocation on the hot input path.
+#[allow(clippy::too_many_arguments)]
 fn send_pad_state(
     socket: &UdpSocket,
     pad: &mut TrackedPad,
     last_seq_by_net_id: &mut [u16; 256],
     tx_monitor: &mut UdpTxMonitor,
     verbose: &AtomicBool,
+    mode: EmulationMode,
     new_state: GamepadState,
+    new_imu: ImuState,
     now: Instant,
 ) {
     let elapsed = now.duration_since(pad.last_sent);
-    let state_changed = new_state != pad.last_state;
-    let buttons_changed = new_state.buttons != pad.last_state.buttons;
+    let mode_changed = mode != pad.last_mode;
+    let imu_changed = mode.is_ds4() && new_imu != pad.last_imu;
+    let state_changed = mode_changed || new_state != pad.last_state || imu_changed;
+    let buttons_changed = mode_changed || new_state.buttons != pad.last_state.buttons;
 
-    // Button transitions and keepalives always send immediately; analog-only jitter
-    // is rate-limited so noisy sticks cannot flood UDP or wrap the 16-bit sequence number,
-    // while `pending_analog` ensures the latest value flushes promptly at MIN_ANALOG_INTERVAL.
+    // Button transitions, mode switches, and keepalives always send immediately; analog/IMU-only
+    // jitter is rate-limited so noisy sticks/gyros cannot flood UDP or wrap the 16-bit sequence
+    // number, while `pending_analog` ensures the latest value flushes promptly at MIN_ANALOG_INTERVAL.
     let (should_send, pending_analog) = decide_state_send(state_changed, buttons_changed, elapsed);
     pad.pending_analog = pending_analog;
 
@@ -210,30 +255,62 @@ fn send_pad_state(
     if let Some(slot) = last_seq_by_net_id.get_mut(usize::from(pad.net_id)) {
         *slot = pad.seq;
     }
-    let pkt = Packet::encode_state(pad.net_id, pad.seq, new_state);
-    tx_monitor.record_result(socket.send(&pkt), WARN_LOG_COOLDOWN, "UDP state send error");
-    // Redundant instant send on button edges so a dropped UDP packet never leaves a button stuck
-    if buttons_changed {
+    if mode.is_ds4() {
+        let pkt = Packet::encode_state_ds4(pad.net_id, pad.seq, new_state, new_imu);
         tx_monitor.record_result(socket.send(&pkt), WARN_LOG_COOLDOWN, "UDP state send error");
+        if buttons_changed {
+            tx_monitor.record_result(socket.send(&pkt), WARN_LOG_COOLDOWN, "UDP state send error");
+        }
+    } else {
+        let pkt = Packet::encode_state(pad.net_id, pad.seq, new_state);
+        tx_monitor.record_result(socket.send(&pkt), WARN_LOG_COOLDOWN, "UDP state send error");
+        // Redundant instant send on button edges so a dropped UDP packet never leaves a button stuck
+        if buttons_changed {
+            tx_monitor.record_result(socket.send(&pkt), WARN_LOG_COOLDOWN, "UDP state send error");
+        }
     }
 
     pad.last_state = new_state;
+    pad.last_imu = new_imu;
+    pad.last_mode = mode;
     pad.last_sent = now;
 
     if state_changed {
-        log_verbose!(
-            verbose,
-            "[TX] pad#{} seq={} btn=0x{:04X} lt={} rt={} L=({},{}) R=({},{})",
-            pad.net_id,
-            pad.seq,
-            new_state.buttons,
-            new_state.lt,
-            new_state.rt,
-            new_state.lx,
-            new_state.ly,
-            new_state.rx,
-            new_state.ry
-        );
+        if mode.is_ds4() {
+            log_verbose!(
+                verbose,
+                "[TX DS4] pad#{} seq={} btn=0x{:04X} lt={} rt={} L=({},{}) R=({},{}) G=({},{},{}) A=({},{},{})",
+                pad.net_id,
+                pad.seq,
+                new_state.buttons,
+                new_state.lt,
+                new_state.rt,
+                new_state.lx,
+                new_state.ly,
+                new_state.rx,
+                new_state.ry,
+                new_imu.gyro_x,
+                new_imu.gyro_y,
+                new_imu.gyro_z,
+                new_imu.accel_x,
+                new_imu.accel_y,
+                new_imu.accel_z
+            );
+        } else {
+            log_verbose!(
+                verbose,
+                "[TX] pad#{} seq={} btn=0x{:04X} lt={} rt={} L=({},{}) R=({},{})",
+                pad.net_id,
+                pad.seq,
+                new_state.buttons,
+                new_state.lt,
+                new_state.rt,
+                new_state.lx,
+                new_state.ly,
+                new_state.rx,
+                new_state.ry
+            );
+        }
     }
 }
 
@@ -771,19 +848,39 @@ fn drain_server_packets(
 #[cfg(target_os = "windows")]
 fn register_dinput_devices(
     di: &mut crate::dinput::DirectInputManager,
+    imu_mgr: &mut crate::imu::ImuManager,
     session: &mut ClientSession<'_>,
+    mode: EmulationMode,
     verb: &str,
 ) {
     let diff = di.enumerate();
     for removed_guid in diff.removed {
         session.disconnect_pad(LocalPadKey::DirectInput(removed_guid));
     }
+    if !diff.added.is_empty() && mode.is_ds4() {
+        imu_mgr.request_rescan();
+        imu_mgr.poll(Instant::now());
+    }
     for added in diff.added {
-        let initial_state = match di.poll_device(added.guid) {
+        let mut initial_state = match di.poll_device(added.guid) {
             crate::dinput::PollOutcome::State(s) => s,
             crate::dinput::PollOutcome::TransientSkip => GamepadState::default(),
             crate::dinput::PollOutcome::Disconnected => continue,
         };
+        let vid_pid = Some(added.vid_pid);
+        let reading = if mode.is_ds4() {
+            let ordinal = session
+                .tracked
+                .values()
+                .filter(|p| p.vid_pid == vid_pid)
+                .count();
+            imu_mgr.reading_for(vid_pid, ordinal)
+        } else {
+            crate::imu::ImuReading::default()
+        };
+        if reading.touchpad_click {
+            initial_state.buttons |= BTN_TOUCHPAD;
+        }
         let detail = match added.profile {
             Some(ref p) => format!("rumble: no, profile: \"{p}\""),
             None => "rumble: no, profile: generic".to_string(),
@@ -793,10 +890,13 @@ fn register_dinput_devices(
             PadMeta {
                 name: added.name,
                 backend_tag: DINPUT_TAG,
+                vid_pid,
                 detail: &detail,
                 verb,
             },
             initial_state,
+            mode,
+            reading.imu,
         );
     }
 }
@@ -806,6 +906,7 @@ fn send_or_register_xinput_pad(
     session: &mut ClientSession<'_>,
     key: LocalPadKey,
     slot: u8,
+    mode: EmulationMode,
     state: GamepadState,
     now: Instant,
     verb: &str,
@@ -816,10 +917,13 @@ fn send_or_register_xinput_pad(
             PadMeta {
                 name: format!("Xbox Controller #{}", slot.saturating_add(1)),
                 backend_tag: XINPUT_TAG,
+                vid_pid: None,
                 detail: "rumble: yes",
                 verb,
             },
             state,
+            mode,
+            ImuState::default(),
         );
         return;
     };
@@ -829,7 +933,9 @@ fn send_or_register_xinput_pad(
         &mut session.last_seq_by_net_id,
         &mut session.tx_monitor,
         session.verbose,
+        mode,
         state,
+        ImuState::default(),
         now,
     );
 }
@@ -838,6 +944,7 @@ fn send_or_register_xinput_pad(
 fn poll_xinput_devices(
     xinput: &mut crate::xinput::XInputManager,
     session: &mut ClientSession<'_>,
+    mode: EmulationMode,
     now: Instant,
     verb: &str,
     force_rescan: bool,
@@ -848,7 +955,7 @@ fn poll_xinput_devices(
         let key = LocalPadKey::XInput(slot);
         match outcome {
             crate::xinput::SlotPoll::Connected(state) => {
-                send_or_register_xinput_pad(session, key, slot, state, now, verb);
+                send_or_register_xinput_pad(session, key, slot, mode, state, now, verb);
             }
             crate::xinput::SlotPoll::Disconnected => {
                 session.disconnect_pad(key);
@@ -894,28 +1001,58 @@ fn clear_expired_rumble(session: &mut ClientSession<'_>, expired: impl IntoItera
 }
 
 #[cfg(target_os = "windows")]
+#[allow(clippy::too_many_arguments)]
 fn poll_dinput_devices(
     di: &mut crate::dinput::DirectInputManager,
+    imu_mgr: &crate::imu::ImuManager,
     session: &mut ClientSession<'_>,
+    mode: EmulationMode,
+    poll_entries: &mut Vec<PadPollEntry>,
     disconnected: &mut Vec<LocalPadKey>,
     now: Instant,
 ) {
     disconnected.clear();
-    for (&key, pad) in session.tracked.iter_mut() {
-        let LocalPadKey::DirectInput(guid) = key else {
+    poll_entries.clear();
+    poll_entries.extend(session.tracked.iter().filter_map(|(&key, p)| match key {
+        LocalPadKey::DirectInput(_) => Some(PadPollEntry {
+            key,
+            net_id: p.net_id,
+            vid_pid: p.vid_pid,
+        }),
+        LocalPadKey::XInput(_) => None,
+    }));
+
+    for entry in poll_entries.iter().copied() {
+        let LocalPadKey::DirectInput(guid) = entry.key else {
+            continue;
+        };
+        let reading = if mode.is_ds4() {
+            let ordinal = session.vid_pid_ordinal_for_net_id(entry.net_id, entry.vid_pid);
+            imu_mgr.reading_for(entry.vid_pid, ordinal)
+        } else {
+            crate::imu::ImuReading::default()
+        };
+        let Some(pad) = session.tracked.get_mut(&entry.key) else {
             continue;
         };
         match di.poll_device(guid) {
-            crate::dinput::PollOutcome::State(new_state) => send_pad_state(
-                session.socket,
-                pad,
-                &mut session.last_seq_by_net_id,
-                &mut session.tx_monitor,
-                session.verbose,
-                new_state,
-                now,
-            ),
-            crate::dinput::PollOutcome::Disconnected => disconnected.push(key),
+            crate::dinput::PollOutcome::State(mut new_state) => {
+                if reading.touchpad_click {
+                    new_state.buttons |= BTN_TOUCHPAD;
+                }
+                send_pad_state(
+                    session.socket,
+                    pad,
+                    &mut session.last_seq_by_net_id,
+                    &mut session.tx_monitor,
+                    session.verbose,
+                    mode,
+                    new_state,
+                    reading.imu,
+                    now,
+                );
+            }
+            crate::dinput::PollOutcome::Disconnected => disconnected.push(entry.key),
             crate::dinput::PollOutcome::TransientSkip => pad.pending_analog = false,
         }
     }
@@ -960,6 +1097,7 @@ fn run_client_windows(
     socket: &UdpSocket,
     running: &Arc<AtomicBool>,
     verbose: &Arc<AtomicBool>,
+    ds4_mode: &Arc<AtomicBool>,
 ) {
     let mut xinput = crate::xinput::XInputManager::new();
     let mut dinput = match crate::dinput::DirectInputManager::new() {
@@ -971,17 +1109,31 @@ fn run_client_windows(
             None
         }
     };
+    let mut imu_mgr = crate::imu::ImuManager::new();
 
     let mut session = ClientSession::new(socket, verbose);
     let mut heartbeat = HeartbeatState::new();
     let mut rx_buf = [0u8; 64];
     let mut disconnected_buf: Vec<LocalPadKey> = Vec::with_capacity(4);
+    let mut poll_entries_buf: Vec<PadPollEntry> = Vec::with_capacity(8);
+    let mut prev_mode = EmulationMode::from_ds4_flag(ds4_mode.load(Ordering::Relaxed));
 
-    poll_xinput_devices(&mut xinput, &mut session, Instant::now(), "detected", true);
+    if prev_mode.is_ds4() {
+        imu_mgr.poll(Instant::now());
+    }
+
+    poll_xinput_devices(
+        &mut xinput,
+        &mut session,
+        prev_mode,
+        Instant::now(),
+        "detected",
+        true,
+    );
 
     let mut last_dinput_enum = Instant::now();
     if let Some(ref mut di) = dinput {
-        register_dinput_devices(di, &mut session, "detected");
+        register_dinput_devices(di, &mut imu_mgr, &mut session, prev_mode, "detected");
         last_dinput_enum = Instant::now();
     }
 
@@ -991,12 +1143,21 @@ fn run_client_windows(
 
     let mut next_tick = Instant::now();
     while running.load(Ordering::Relaxed) {
+        let current_mode = EmulationMode::from_ds4_flag(ds4_mode.load(Ordering::Relaxed));
+        if current_mode != prev_mode {
+            if current_mode.is_ds4() {
+                imu_mgr.request_rescan();
+            } else {
+                imu_mgr.clear();
+            }
+            prev_mode = current_mode;
+        }
         sleep_until_next_tick(&mut next_tick, &session);
 
         if let Some(ref mut di) = dinput
             && last_dinput_enum.elapsed() >= DINPUT_ENUM_INTERVAL
         {
-            register_dinput_devices(di, &mut session, "connected");
+            register_dinput_devices(di, &mut imu_mgr, &mut session, current_mode, "connected");
             last_dinput_enum = Instant::now();
         }
 
@@ -1011,6 +1172,9 @@ fn run_client_windows(
         );
 
         let now = Instant::now();
+        if current_mode.is_ds4() {
+            imu_mgr.poll(now);
+        }
         heartbeat.check_unreachable(
             server_addr,
             session.tracked.is_empty(),
@@ -1020,10 +1184,18 @@ fn run_client_windows(
 
         clear_expired_rumble(&mut session, xinput.tick_rumble_safety(now));
 
-        poll_xinput_devices(&mut xinput, &mut session, now, "connected", false);
+        poll_xinput_devices(&mut xinput, &mut session, current_mode, now, "connected", false);
 
         if let Some(ref mut di) = dinput {
-            poll_dinput_devices(di, &mut session, &mut disconnected_buf, now);
+            poll_dinput_devices(
+                di,
+                &imu_mgr,
+                &mut session,
+                current_mode,
+                &mut poll_entries_buf,
+                &mut disconnected_buf,
+                now,
+            );
         }
 
         heartbeat.reset_if_idle(&mut session);
@@ -1057,54 +1229,101 @@ fn rumble_detail(gamepad: &Gamepad<'_>) -> &'static str {
 
 /// Registers a gilrs gamepad with the session (no-op if it is already tracked).
 #[cfg(not(target_os = "windows"))]
-fn register_gilrs_pad(gilrs: &Gilrs, session: &mut ClientSession<'_>, id: GamepadId, verb: &str) {
+fn register_gilrs_pad(
+    gilrs: &Gilrs,
+    imu_mgr: &mut crate::imu::ImuManager,
+    session: &mut ClientSession<'_>,
+    id: GamepadId,
+    mode: EmulationMode,
+    verb: &str,
+) {
     let key = LocalPadKey::Gilrs(id);
     if session.tracked.contains_key(&key) {
         return;
     }
+    if mode.is_ds4() {
+        imu_mgr.request_rescan();
+        imu_mgr.poll(Instant::now());
+    }
     let gamepad = gilrs.gamepad(id);
-    let state = read_gamepad_state(&gamepad);
+    let mut state = read_gamepad_state(&gamepad);
+    let vid_pid = gamepad.vendor_id().zip(gamepad.product_id());
+    let reading = if mode.is_ds4() {
+        let ordinal = session
+            .tracked
+            .values()
+            .filter(|p| p.vid_pid == vid_pid)
+            .count();
+        imu_mgr.reading_for(vid_pid, ordinal)
+    } else {
+        crate::imu::ImuReading::default()
+    };
+    if reading.touchpad_click {
+        state.buttons |= BTN_TOUCHPAD;
+    }
     session.register_pad(
         key,
         PadMeta {
             name: gamepad.name().to_string(),
             backend_tag: XINPUT_TAG,
+            vid_pid,
             detail: rumble_detail(&gamepad),
             verb,
         },
         state,
+        mode,
+        reading.imu,
     );
 }
 
 /// Dispatches one gilrs event. Discrete button/D-pad transitions are sent immediately so
 /// fast motion inputs are never coalesced; analog changes are batched via `dirty_ids`.
 #[cfg(not(target_os = "windows"))]
+#[allow(clippy::too_many_arguments)]
 fn handle_gilrs_event(
     gilrs: &Gilrs,
+    imu_mgr: &mut crate::imu::ImuManager,
     session: &mut ClientSession<'_>,
     dirty_ids: &mut HashSet<GamepadId>,
     id: GamepadId,
     event: EventType,
+    mode: EmulationMode,
 ) {
     match event {
-        EventType::Connected => register_gilrs_pad(gilrs, session, id, "connected"),
+        EventType::Connected => register_gilrs_pad(gilrs, imu_mgr, session, id, mode, "connected"),
         EventType::Disconnected => session.disconnect_pad(LocalPadKey::Gilrs(id)),
         _ if !is_discrete_event(&event) => {
             dirty_ids.insert(id);
         }
         _ => {
             dirty_ids.remove(&id);
-            let Some(pad) = session.tracked.get_mut(&LocalPadKey::Gilrs(id)) else {
+            let key = LocalPadKey::Gilrs(id);
+            let Some((net_id, vid_pid)) = session.tracked.get(&key).map(|p| (p.net_id, p.vid_pid))
+            else {
                 return;
             };
-            let new_state = read_gamepad_state(&gilrs.gamepad(id));
+            let reading = if mode.is_ds4() {
+                let ordinal = session.vid_pid_ordinal_for_net_id(net_id, vid_pid);
+                imu_mgr.reading_for(vid_pid, ordinal)
+            } else {
+                crate::imu::ImuReading::default()
+            };
+            let Some(pad) = session.tracked.get_mut(&key) else {
+                return;
+            };
+            let mut new_state = read_gamepad_state(&gilrs.gamepad(id));
+            if reading.touchpad_click {
+                new_state.buttons |= BTN_TOUCHPAD;
+            }
             send_pad_state(
                 session.socket,
                 pad,
                 &mut session.last_seq_by_net_id,
                 &mut session.tx_monitor,
                 session.verbose,
+                mode,
                 new_state,
+                reading.imu,
                 Instant::now(),
             );
         }
@@ -1116,14 +1335,16 @@ fn handle_gilrs_event(
 #[cfg(not(target_os = "windows"))]
 fn drain_gilrs_events(
     gilrs: &mut Gilrs,
+    imu_mgr: &mut crate::imu::ImuManager,
     session: &mut ClientSession<'_>,
     dirty_ids: &mut HashSet<GamepadId>,
+    mode: EmulationMode,
     wait_timeout: Option<Duration>,
 ) {
     let mut next_ev = next_event_filtered(gilrs, wait_timeout);
     let mut events_this_tick = 0usize;
     while let Some(Event { id, event, .. }) = next_ev {
-        handle_gilrs_event(gilrs, session, dirty_ids, id, event);
+        handle_gilrs_event(gilrs, imu_mgr, session, dirty_ids, id, event, mode);
         events_this_tick = events_this_tick.saturating_add(1);
         if events_this_tick >= MAX_EVENTS_PER_TICK {
             break;
@@ -1132,29 +1353,59 @@ fn drain_gilrs_events(
     }
 }
 
-/// Sends state for every pad that is dirty, has a deferred analog update, or is due a keepalive.
+/// Sends state for every pad that is dirty, changed mode/IMU, has a deferred analog update,
+/// or is due a keepalive.
 #[cfg(not(target_os = "windows"))]
+#[allow(clippy::too_many_arguments)]
 fn flush_gilrs_pads(
     gilrs: &Gilrs,
+    imu_mgr: &crate::imu::ImuManager,
     session: &mut ClientSession<'_>,
     dirty_ids: &HashSet<GamepadId>,
+    poll_entries: &mut Vec<PadPollEntry>,
+    mode: EmulationMode,
     now: Instant,
 ) {
-    for (&key, pad) in session.tracked.iter_mut() {
-        let LocalPadKey::Gilrs(gid) = key;
-        let is_dirty = dirty_ids.contains(&gid) || pad.pending_analog;
+    poll_entries.clear();
+    poll_entries.extend(session.tracked.iter().map(|(&key, p)| PadPollEntry {
+        key,
+        net_id: p.net_id,
+        vid_pid: p.vid_pid,
+    }));
+
+    for entry in poll_entries.iter().copied() {
+        let LocalPadKey::Gilrs(gid) = entry.key;
+        let reading = if mode.is_ds4() {
+            let ordinal = session.vid_pid_ordinal_for_net_id(entry.net_id, entry.vid_pid);
+            imu_mgr.reading_for(entry.vid_pid, ordinal)
+        } else {
+            crate::imu::ImuReading::default()
+        };
+        let Some(pad) = session.tracked.get_mut(&entry.key) else {
+            continue;
+        };
+        let mode_changed = mode != pad.last_mode;
+        let imu_changed = mode.is_ds4()
+            && (reading.imu != pad.last_imu
+                || reading.touchpad_click != ((pad.last_state.buttons & BTN_TOUCHPAD) != 0));
+        let is_dirty = dirty_ids.contains(&gid) || pad.pending_analog || mode_changed || imu_changed;
         let needs_keepalive = now.duration_since(pad.last_sent) >= KEEPALIVE_INTERVAL;
         if !is_dirty && !needs_keepalive {
             continue;
         }
-        let new_state = read_gamepad_state(&gilrs.gamepad(gid));
+        let mut new_state = read_gamepad_state(&gilrs.gamepad(gid));
+        if reading.touchpad_click {
+            new_state.buttons |= BTN_TOUCHPAD;
+        }
         send_pad_state(
             session.socket,
             pad,
             &mut session.last_seq_by_net_id,
             &mut session.tx_monitor,
             session.verbose,
+            mode,
             new_state,
+            reading.imu,
             now,
         );
     }
@@ -1166,6 +1417,7 @@ fn run_client_gilrs(
     socket: &UdpSocket,
     running: &Arc<AtomicBool>,
     verbose: &Arc<AtomicBool>,
+    ds4_mode: &Arc<AtomicBool>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     // Disable gilrs's default deadzone and jitter filters so raw analog inputs reach the host PC
     // untouched; we keep only `axis_dpad_to_button`.
@@ -1175,13 +1427,19 @@ fn run_client_gilrs(
         .build()
         .map_err(|e| format!("Failed to initialize gamepad input (gilrs): {e}"))?;
 
+    let mut imu_mgr = crate::imu::ImuManager::new();
     let mut session = ClientSession::new(socket, verbose);
     let mut heartbeat = HeartbeatState::new();
     let mut rx_buf = [0u8; 64];
+    let mut prev_mode = EmulationMode::from_ds4_flag(ds4_mode.load(Ordering::Relaxed));
+
+    if prev_mode.is_ds4() {
+        imu_mgr.poll(Instant::now());
+    }
 
     let initial_ids: Vec<GamepadId> = gilrs.gamepads().map(|(gid, _)| gid).collect();
     for gid in initial_ids {
-        register_gilrs_pad(&gilrs, &mut session, gid, "detected");
+        register_gilrs_pad(&gilrs, &mut imu_mgr, &mut session, gid, prev_mode, "detected");
     }
 
     if session.tracked.is_empty() {
@@ -1190,23 +1448,45 @@ fn run_client_gilrs(
 
     let mut dirty_ids: HashSet<GamepadId> = HashSet::with_capacity(8);
     let mut silently_gone: Vec<LocalPadKey> = Vec::with_capacity(4);
+    let mut poll_entries_buf: Vec<PadPollEntry> = Vec::with_capacity(8);
 
     while running.load(Ordering::Relaxed) {
         dirty_ids.clear();
+        let current_mode = EmulationMode::from_ds4_flag(ds4_mode.load(Ordering::Relaxed));
+        if current_mode != prev_mode {
+            if current_mode.is_ds4() {
+                imu_mgr.request_rescan();
+            } else {
+                imu_mgr.clear();
+            }
+            prev_mode = current_mode;
+        }
 
         // Block briefly waiting for the first input event (wakes instantly on event arrival via
         // epoll), then drain a bounded batch so defective hardware or noisy accelerometers can
         // never starve rumble, keepalives, or quit.
         let loop_now = Instant::now();
+        let base_timeout = if current_mode.is_ds4() && imu_mgr.has_devices() {
+            MIN_ANALOG_INTERVAL
+        } else {
+            EVENT_WAIT_TIMEOUT
+        };
         let wait_timeout = compute_event_wait_timeout(
-            EVENT_WAIT_TIMEOUT,
+            base_timeout,
             session
                 .tracked
                 .values()
                 .filter(|p| p.pending_analog)
                 .map(|p| loop_now.duration_since(p.last_sent)),
         );
-        drain_gilrs_events(&mut gilrs, &mut session, &mut dirty_ids, wait_timeout);
+        drain_gilrs_events(
+            &mut gilrs,
+            &mut imu_mgr,
+            &mut session,
+            &mut dirty_ids,
+            current_mode,
+            wait_timeout,
+        );
 
         drain_server_packets(
             server_addr,
@@ -1220,6 +1500,9 @@ fn run_client_gilrs(
         );
 
         let now = Instant::now();
+        if current_mode.is_ds4() {
+            imu_mgr.poll(now);
+        }
         heartbeat.check_unreachable(
             server_addr,
             session.tracked.is_empty(),
@@ -1236,7 +1519,15 @@ fn run_client_gilrs(
             session.disconnect_pad(key);
         }
 
-        flush_gilrs_pads(&gilrs, &mut session, &dirty_ids, now);
+        flush_gilrs_pads(
+            &gilrs,
+            &imu_mgr,
+            &mut session,
+            &dirty_ids,
+            &mut poll_entries_buf,
+            current_mode,
+            now,
+        );
 
         heartbeat.reset_if_idle(&mut session);
     }
@@ -1270,6 +1561,7 @@ pub fn run_client(
     server_addr: SocketAddr,
     running: Arc<AtomicBool>,
     verbose: Arc<AtomicBool>,
+    ds4_mode: Arc<AtomicBool>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     if !server_addr.is_ipv4() {
         return Err(format!(
@@ -1284,14 +1576,18 @@ pub fn run_client(
         .map_err(|e| format!("Failed to connect UDP socket to {server_addr}: {e}"))?;
     socket.set_nonblocking(true)?;
 
-    log_info(&format!("[CLIENT] Streaming gamepads to {server_addr}"));
-    log_info("[CLIENT] Keys: [V] toggle verbose logs | [Q] quit");
+    let initial_mode = EmulationMode::from_ds4_flag(ds4_mode.load(Ordering::Relaxed));
+    log_info(&format!(
+        "[CLIENT] Streaming gamepads to {server_addr} (mode: {})",
+        initial_mode.label()
+    ));
+    log_info("[CLIENT] Keys: [M] toggle Xbox 360 / DualShock 4 | [V] toggle verbose logs | [Q] quit");
 
     #[cfg(target_os = "windows")]
-    run_client_windows(server_addr, &socket, &running, &verbose);
+    run_client_windows(server_addr, &socket, &running, &verbose, &ds4_mode);
 
     #[cfg(not(target_os = "windows"))]
-    run_client_gilrs(server_addr, &socket, &running, &verbose)?;
+    run_client_gilrs(server_addr, &socket, &running, &verbose, &ds4_mode)?;
 
     log_info("[CLIENT] Stopped.");
     Ok(())

@@ -1342,6 +1342,7 @@ mod win {
 
     pub struct DiAddedDevice {
         pub guid: RawGuid,
+        pub vid_pid: (u16, u16),
         pub name: String,
         pub profile: Option<String>,
     }
@@ -1537,6 +1538,7 @@ mod win {
                     self.devices.insert(info.instance_guid, dev);
                     added.push(DiAddedDevice {
                         guid: info.instance_guid,
+                        vid_pid: info.product_guid.vid_pid(),
                         name: info.name,
                         profile,
                     });

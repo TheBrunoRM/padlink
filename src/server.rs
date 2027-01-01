@@ -1,8 +1,9 @@
 use crate::log::{UdpTxMonitor, log_info, log_verbose, maybe_log_throttled};
 use crate::protocol::{
-    DecodeError, GamepadState, PROTOCOL_VERSION, Packet, RumbleState, is_newer_seq,
+    DecodeError, EmulationMode, GamepadState, ImuState, PROTOCOL_VERSION, Packet, RumbleState,
+    is_newer_seq,
 };
-use crate::virtual_pad::{VirtualPad, VirtualPadBus};
+use crate::virtual_pad::{PadError, VirtualPad, VirtualPadBus};
 use if_addrs::IfAddr;
 use std::collections::{HashMap, HashSet};
 use std::io;
@@ -25,15 +26,162 @@ const MAX_PADS: usize = 64;
 const MAX_CONSECUTIVE_UPDATE_ERRORS: u32 = 5;
 const RELEASES_URL: &str = "https://github.com/TheBrunoRM/padwarp/releases";
 
-struct ActivePad {
-    pad: VirtualPad,
+struct ActivePad<P = VirtualPad> {
+    pad: P,
+    mode: EmulationMode,
     last_seq: u16,
-    applied_state: Option<GamepadState>,
+    applied_state: Option<(GamepadState, ImuState)>,
     last_seen: Instant,
     last_rumble: RumbleState,
     last_rumble_sent: Instant,
     neutralized: bool,
     consecutive_errors: u32,
+}
+
+trait PadDevice {
+    fn update(&mut self, state: GamepadState, imu: ImuState) -> Result<(), PadError>;
+}
+
+impl PadDevice for VirtualPad {
+    #[inline]
+    fn update(&mut self, state: GamepadState, imu: ImuState) -> Result<(), PadError> {
+        VirtualPad::update(self, state, imu)
+    }
+}
+
+fn pad_label(mode: EmulationMode, controller_id: u8) -> String {
+    format!("PadWarp {} #{controller_id}", mode.label())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SlotAction {
+    IgnoredStale,
+    Updated,
+    Unchanged,
+    TransientError,
+    PermanentError { reset: bool },
+    HotSwapped { from: EmulationMode, to: EmulationMode },
+    Created { mode: EmulationMode },
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_incoming_state<P, F>(
+    pads: &mut HashMap<(SocketAddr, u8), ActivePad<P>>,
+    failed_creates: &mut HashMap<(SocketAddr, u8), Instant>,
+    recently_disconnected: &mut HashMap<(SocketAddr, u8), (u16, Instant)>,
+    key: (SocketAddr, u8),
+    mode: EmulationMode,
+    seq: u16,
+    state: GamepadState,
+    imu: ImuState,
+    now: Instant,
+    create_pad: F,
+) -> Result<SlotAction, PadError>
+where
+    P: PadDevice,
+    F: FnOnce(&str, EmulationMode) -> Result<P, PadError>,
+{
+    let mut swapped_from: Option<EmulationMode> = None;
+
+    if let Some(active) = pads.get_mut(&key) {
+        if !is_newer_seq(seq, active.last_seq) {
+            return Ok(SlotAction::IgnoredStale);
+        }
+        if active.mode == mode {
+            active.last_seq = seq;
+            active.last_seen = now;
+            active.neutralized = false;
+            if active.applied_state == Some((state, imu)) {
+                return Ok(SlotAction::Unchanged);
+            }
+            return match active.pad.update(state, imu) {
+                Ok(()) => {
+                    active.applied_state = Some((state, imu));
+                    active.consecutive_errors = 0;
+                    Ok(SlotAction::Updated)
+                }
+                Err(e) if e.transient => Ok(SlotAction::TransientError),
+                Err(e) => {
+                    active.consecutive_errors += 1;
+                    let errors = active.consecutive_errors;
+                    let reset = errors >= MAX_CONSECUTIVE_UPDATE_ERRORS;
+                    if reset {
+                        pads.remove(&key);
+                        failed_creates.insert(key, now);
+                    }
+                    if errors == 1 || reset {
+                        Err(e)
+                    } else {
+                        Ok(SlotAction::PermanentError { reset })
+                    }
+                }
+            };
+        }
+        // Mode changed (e.g. user pressed [M] on the client): cleanly unplug the previous
+        // virtual pad first so the OS sees the old device disappear before creating the new one.
+        swapped_from = Some(active.mode);
+        pads.remove(&key);
+    } else if let Some(&(last_seq, disconnected_at)) = recently_disconnected.get(&key) {
+        if is_stale_post_disconnect(seq, last_seq, disconnected_at, now) {
+            return Ok(SlotAction::IgnoredStale);
+        }
+        recently_disconnected.remove(&key);
+    }
+
+    let label = pad_label(mode, key.1);
+    match create_pad(&label, mode) {
+        Ok(mut pad) => {
+            failed_creates.remove(&key);
+            let applied_state = pad.update(state, imu).ok().map(|()| (state, imu));
+            pads.insert(
+                key,
+                ActivePad {
+                    pad,
+                    mode,
+                    last_seq: seq,
+                    applied_state,
+                    last_seen: now,
+                    last_rumble: RumbleState::default(),
+                    last_rumble_sent: now,
+                    neutralized: false,
+                    consecutive_errors: 0,
+                },
+            );
+            Ok(match swapped_from {
+                Some(from) => SlotAction::HotSwapped { from, to: mode },
+                None => SlotAction::Created { mode },
+            })
+        }
+        Err(e) => {
+            failed_creates.insert(key, now);
+            Err(e)
+        }
+    }
+}
+
+fn neutralize_if_silent<P: PadDevice>(active: &mut ActivePad<P>, now: Instant) -> bool {
+    let silence = now.duration_since(active.last_seen);
+    if silence <= NEUTRALIZE_TIMEOUT || active.neutralized {
+        return false;
+    }
+    let neutral = (GamepadState::default(), ImuState::default());
+    if active.applied_state != Some(neutral) {
+        match active.pad.update(neutral.0, neutral.1) {
+            Ok(()) => {
+                active.applied_state = Some(neutral);
+                active.neutralized = true;
+                true
+            }
+            Err(e) if e.transient => false,
+            Err(_) => {
+                active.neutralized = true;
+                false
+            }
+        }
+    } else {
+        active.neutralized = true;
+        false
+    }
 }
 
 fn local_lan_ipv4s() -> Vec<Ipv4Addr> {
@@ -143,36 +291,6 @@ fn log_listen_banner(bind_ip: Ipv4Addr, bound_port: u16, host_name: &str) {
 
 type PadKey = (SocketAddr, u8);
 
-/// Fail-safe for brief Wi-Fi drops: releases buttons and centers sticks while keeping the
-/// virtual Xbox 360 slot alive until `PAD_TIMEOUT`.
-fn neutralize_silent_pad(
-    active: &mut ActivePad,
-    key: PadKey,
-    silence: Duration,
-    verbose: &AtomicBool,
-) {
-    let neutral = GamepadState::default();
-    if active.applied_state == Some(neutral) {
-        active.neutralized = true;
-        return;
-    }
-    match active.pad.update(neutral) {
-        Ok(()) => {
-            active.applied_state = Some(neutral);
-            active.neutralized = true;
-            log_verbose!(
-                verbose,
-                "[FAILSAFE] Neutralized pad #{} from {} after {}ms silence",
-                key.1,
-                key.0,
-                silence.as_millis()
-            );
-        }
-        Err(e) if e.transient => {}
-        Err(_) => active.neutralized = true,
-    }
-}
-
 /// Forwards a host rumble update to the owning client, or refreshes a continuous non-zero
 /// rumble so client safety timers don't cut it short.
 fn forward_pad_rumble(
@@ -261,7 +379,19 @@ impl Server {
                 controller_id,
                 seq,
                 state,
-            }) => self.handle_state((src, controller_id), seq, state),
+            }) => self.handle_state(
+                (src, controller_id),
+                EmulationMode::Xbox360,
+                seq,
+                state,
+                ImuState::default(),
+            ),
+            Ok(Packet::StateDs4 {
+                controller_id,
+                seq,
+                state,
+                imu,
+            }) => self.handle_state((src, controller_id), EmulationMode::DualShock4, seq, state, imu),
             Ok(Packet::Disconnect { controller_id }) => {
                 self.handle_disconnect((src, controller_id));
             }
@@ -322,80 +452,129 @@ impl Server {
         ));
     }
 
-    fn handle_state(&mut self, key: PadKey, seq: u16, state: GamepadState) {
-        let now = Instant::now();
-        if !self.update_existing_pad(key, seq, state, now) {
-            self.create_pad(key, seq, state, now);
-        }
-    }
-
-    /// Updates an existing virtual pad in place. Returns `false` if `key` is not tracked yet.
-    fn update_existing_pad(
+    fn handle_state(
         &mut self,
         key: PadKey,
+        mode: EmulationMode,
         seq: u16,
         state: GamepadState,
-        now: Instant,
-    ) -> bool {
+        imu: ImuState,
+    ) {
         let (src, controller_id) = key;
-        let Some(active) = self.pads.get_mut(&key) else {
-            return false;
-        };
-        if !is_newer_seq(seq, active.last_seq) {
-            return true;
-        }
-        active.last_seq = seq;
-        active.last_seen = now;
-        active.neutralized = false;
+        let now = Instant::now();
+        let is_existing_same_mode = self.pads.get(&key).is_some_and(|a| a.mode == mode);
 
-        if active.applied_state == Some(state) {
-            self.ack(src, now);
-            return true;
-        }
-
-        let e = match active.pad.update(state) {
-            Ok(()) => {
-                active.applied_state = Some(state);
-                active.consecutive_errors = 0;
-                self.ack(src, now);
-                log_verbose!(
-                    &self.verbose,
-                    "[RX] {src} pad#{controller_id} seq={seq} btn=0x{:04X} lt={} rt={} L=({},{}) R=({},{})",
-                    state.buttons,
-                    state.lt,
-                    state.rt,
-                    state.lx,
-                    state.ly,
-                    state.rx,
-                    state.ry
-                );
-                return true;
+        if !is_existing_same_mode {
+            if !self.pads.contains_key(&key) {
+                if self.pads.len() >= MAX_PADS {
+                    maybe_log_throttled!(
+                        &mut self.last_limit_warn,
+                        WARN_LOG_COOLDOWN,
+                        "[WARN] Maximum virtual pad limit ({MAX_PADS}) reached; ignoring pad #{controller_id} from {src}."
+                    );
+                    return;
+                }
+                if let Some(&failed_at) = self.failed_creates.get(&key)
+                    && now.duration_since(failed_at) < CREATE_RETRY_COOLDOWN
+                {
+                    return;
+                }
             }
-            Err(e) => e,
-        };
 
-        if e.transient {
-            // Driver still finishing pad startup; next packet/keepalive will retry.
-            self.ack(src, now);
-            return true;
+            if !self.ensure_bus(key, now) {
+                return;
+            }
         }
 
-        active.consecutive_errors = active.consecutive_errors.saturating_add(1);
-        let errors = active.consecutive_errors;
-        if errors == 1 {
-            log_info(&format!(
-                "[WARN] Failed to update pad #{controller_id} ({src}): {e}"
-            ));
+        let bus = &self.bus;
+        match apply_incoming_state(
+            &mut self.pads,
+            &mut self.failed_creates,
+            &mut self.recently_disconnected,
+            key,
+            mode,
+            seq,
+            state,
+            imu,
+            now,
+            |label, pad_mode| bus.create_pad(label, pad_mode),
+        ) {
+            Ok(SlotAction::IgnoredStale | SlotAction::PermanentError { .. }) => {}
+            Ok(SlotAction::Unchanged | SlotAction::TransientError) => {
+                self.ack(src, now);
+            }
+            Ok(SlotAction::Updated) => {
+                self.ack(src, now);
+                if mode.is_ds4() {
+                    log_verbose!(
+                        &self.verbose,
+                        "[RX DS4] {src} pad#{controller_id} seq={seq} btn=0x{:04X} lt={} rt={} L=({},{}) R=({},{}) G=({},{},{}) A=({},{},{})",
+                        state.buttons,
+                        state.lt,
+                        state.rt,
+                        state.lx,
+                        state.ly,
+                        state.rx,
+                        state.ry,
+                        imu.gyro_x,
+                        imu.gyro_y,
+                        imu.gyro_z,
+                        imu.accel_x,
+                        imu.accel_y,
+                        imu.accel_z
+                    );
+                } else {
+                    log_verbose!(
+                        &self.verbose,
+                        "[RX] {src} pad#{controller_id} seq={seq} btn=0x{:04X} lt={} rt={} L=({},{}) R=({},{})",
+                        state.buttons,
+                        state.lt,
+                        state.rt,
+                        state.lx,
+                        state.ly,
+                        state.rx,
+                        state.ry
+                    );
+                }
+            }
+            Ok(SlotAction::Created { mode: created_mode }) => {
+                self.ack(src, now);
+                log_info(&format!(
+                    "[+] Virtual {} pad #{controller_id} plugged in (from {src}, active: {})",
+                    created_mode.label(),
+                    self.pads.len()
+                ));
+            }
+            Ok(SlotAction::HotSwapped { from, to }) => {
+                self.ack(src, now);
+                log_info(&format!(
+                    "[~] Virtual pad #{controller_id} switched {} -> {} (from {src}, active: {})",
+                    from.label(),
+                    to.label(),
+                    self.pads.len()
+                ));
+            }
+            Err(e) => {
+                if is_existing_same_mode {
+                    if self.pads.contains_key(&key) {
+                        log_info(&format!(
+                            "[WARN] Failed to update pad #{controller_id} ({src}): {e}"
+                        ));
+                    } else {
+                        log_info(&format!(
+                            "[WARN] Resetting virtual pad #{controller_id} ({src}) after {MAX_CONSECUTIVE_UPDATE_ERRORS} consecutive errors; will recreate."
+                        ));
+                        self.bus_needs_reconnect = true;
+                    }
+                } else {
+                    self.bus_needs_reconnect = true;
+                    log_info(&format!(
+                        "[ERR] Could not create virtual {} pad #{controller_id}: {e}",
+                        mode.label()
+                    ));
+                }
+            }
         }
-        if errors >= MAX_CONSECUTIVE_UPDATE_ERRORS {
-            log_info(&format!(
-                "[WARN] Resetting virtual pad #{controller_id} ({src}) after {errors} consecutive errors; will recreate."
-            ));
-            self.pads.remove(&key);
-            self.failed_creates.insert(key, now);
-            self.bus_needs_reconnect = true;
-        }
-        true
     }
 
     /// Reconnects the virtual gamepad bus if flagged; returns `false` if the driver is
@@ -417,78 +596,6 @@ impl Server {
                 false
             }
         }
-    }
-
-    fn is_blocked_by_disconnect_grace(&mut self, key: PadKey, seq: u16, now: Instant) -> bool {
-        let Some(&(last_seq, disconnected_at)) = self.recently_disconnected.get(&key) else {
-            return false;
-        };
-        if is_stale_post_disconnect(seq, last_seq, disconnected_at, now) {
-            return true;
-        }
-        self.recently_disconnected.remove(&key);
-        false
-    }
-
-    fn create_pad(&mut self, key: PadKey, seq: u16, state: GamepadState, now: Instant) {
-        let (src, controller_id) = key;
-
-        if self.is_blocked_by_disconnect_grace(key, seq, now) {
-            return;
-        }
-
-        if self.pads.len() >= MAX_PADS {
-            maybe_log_throttled!(
-                &mut self.last_limit_warn,
-                WARN_LOG_COOLDOWN,
-                "[WARN] Maximum virtual pad limit ({MAX_PADS}) reached; ignoring pad #{controller_id} from {src}."
-            );
-            return;
-        }
-
-        if let Some(&failed_at) = self.failed_creates.get(&key)
-            && now.duration_since(failed_at) < CREATE_RETRY_COOLDOWN
-        {
-            return;
-        }
-
-        if !self.ensure_bus(key, now) {
-            return;
-        }
-
-        let label = format!("PadWarp Xbox 360 #{controller_id}");
-        let mut pad = match self.bus.create_pad(&label) {
-            Ok(pad) => pad,
-            Err(e) => {
-                self.failed_creates.insert(key, now);
-                self.bus_needs_reconnect = true;
-                log_info(&format!(
-                    "[ERR] Could not create virtual pad #{controller_id}: {e}"
-                ));
-                return;
-            }
-        };
-
-        self.failed_creates.remove(&key);
-        let applied_state = pad.update(state).ok().map(|()| state);
-        self.pads.insert(
-            key,
-            ActivePad {
-                pad,
-                last_seq: seq,
-                applied_state,
-                last_seen: now,
-                last_rumble: RumbleState::default(),
-                last_rumble_sent: now,
-                neutralized: false,
-                consecutive_errors: 0,
-            },
-        );
-        self.ack(src, now);
-        log_info(&format!(
-            "[+] Virtual pad #{controller_id} plugged in (from {src}, active: {})",
-            self.pads.len()
-        ));
     }
 
     /// Polls at 2 ms only while at least one pad is active so idle servers sleep 25x longer.
@@ -535,8 +642,15 @@ impl Server {
             let silence = now.duration_since(active.last_seen);
             if silence > PAD_TIMEOUT {
                 self.expired_buf.push(key);
-            } else if silence > NEUTRALIZE_TIMEOUT && !active.neutralized {
-                neutralize_silent_pad(active, key, silence, &self.verbose);
+            } else if neutralize_if_silent(active, now) {
+                log_verbose!(
+                    &self.verbose,
+                    "[FAILSAFE] Neutralized {} pad #{} from {} after {}ms silence",
+                    active.mode.label(),
+                    key.1,
+                    key.0,
+                    silence.as_millis()
+                );
             }
         }
 
@@ -666,5 +780,143 @@ mod tests {
             base + ACK_INTERVAL - Duration::from_millis(1)
         ));
         assert!(should_send_ack(Some(base), base + ACK_INTERVAL));
+    }
+
+    struct MockPad {
+        mode: EmulationMode,
+        updates: Vec<(GamepadState, ImuState)>,
+    }
+
+    impl PadDevice for MockPad {
+        fn update(&mut self, state: GamepadState, imu: ImuState) -> Result<(), PadError> {
+            self.updates.push((state, imu));
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn hotswaps_virtual_pad_between_xbox360_and_ds4() {
+        let mut pads: HashMap<(SocketAddr, u8), ActivePad<MockPad>> = HashMap::new();
+        let mut failed_creates = HashMap::new();
+        let mut recently_disconnected = HashMap::new();
+        let key = ("127.0.0.1:50000".parse().unwrap(), 0u8);
+        let t0 = Instant::now();
+
+        let state_x = GamepadState {
+            buttons: crate::protocol::BTN_A,
+            ..Default::default()
+        };
+        let action = apply_incoming_state(
+            &mut pads,
+            &mut failed_creates,
+            &mut recently_disconnected,
+            key,
+            EmulationMode::Xbox360,
+            1,
+            state_x,
+            ImuState::default(),
+            t0,
+            |_label, mode| Ok(MockPad { mode, updates: Vec::new() }),
+        )
+        .unwrap();
+        assert_eq!(
+            action,
+            SlotAction::Created {
+                mode: EmulationMode::Xbox360
+            }
+        );
+        assert_eq!(pads[&key].pad.mode, EmulationMode::Xbox360);
+
+        // Switch live to DualShock 4 with non-zero gyro/accel.
+        let imu = ImuState {
+            gyro_x: 320,
+            gyro_y: -480,
+            gyro_z: 160,
+            accel_x: 100,
+            accel_y: 8192,
+            accel_z: -50,
+        };
+        let state_ds4 = GamepadState {
+            buttons: crate::protocol::BTN_TOUCHPAD,
+            ..Default::default()
+        };
+        let action = apply_incoming_state(
+            &mut pads,
+            &mut failed_creates,
+            &mut recently_disconnected,
+            key,
+            EmulationMode::DualShock4,
+            2,
+            state_ds4,
+            imu,
+            t0 + Duration::from_millis(10),
+            |_label, mode| Ok(MockPad { mode, updates: Vec::new() }),
+        )
+        .unwrap();
+        assert_eq!(
+            action,
+            SlotAction::HotSwapped {
+                from: EmulationMode::Xbox360,
+                to: EmulationMode::DualShock4,
+            }
+        );
+        assert_eq!(pads[&key].mode, EmulationMode::DualShock4);
+        assert_eq!(pads[&key].pad.mode, EmulationMode::DualShock4);
+        assert_eq!(pads[&key].pad.updates, vec![(state_ds4, imu)]);
+
+        // A stale out-of-order Xbox 360 packet (seq=1) must NOT revert the hot-swap.
+        let stale = apply_incoming_state(
+            &mut pads,
+            &mut failed_creates,
+            &mut recently_disconnected,
+            key,
+            EmulationMode::Xbox360,
+            1,
+            state_x,
+            ImuState::default(),
+            t0 + Duration::from_millis(12),
+            |_label, mode| Ok(MockPad { mode, updates: Vec::new() }),
+        )
+        .unwrap();
+        assert_eq!(stale, SlotAction::IgnoredStale);
+        assert_eq!(pads[&key].mode, EmulationMode::DualShock4);
+
+        // Fail-safe neutralization at >600 ms silence zeroes both gamepad and gyro/accel.
+        assert!(!neutralize_if_silent(
+            pads.get_mut(&key).unwrap(),
+            t0 + Duration::from_millis(610)
+        ));
+        assert!(neutralize_if_silent(
+            pads.get_mut(&key).unwrap(),
+            t0 + Duration::from_millis(611)
+        ));
+        assert_eq!(
+            pads[&key].pad.updates.last(),
+            Some(&(GamepadState::default(), ImuState::default()))
+        );
+
+        // Switch back to Xbox 360 with newer seq=3.
+        let action_back = apply_incoming_state(
+            &mut pads,
+            &mut failed_creates,
+            &mut recently_disconnected,
+            key,
+            EmulationMode::Xbox360,
+            3,
+            state_x,
+            ImuState::default(),
+            t0 + Duration::from_millis(700),
+            |_label, mode| Ok(MockPad { mode, updates: Vec::new() }),
+        )
+        .unwrap();
+        assert_eq!(
+            action_back,
+            SlotAction::HotSwapped {
+                from: EmulationMode::DualShock4,
+                to: EmulationMode::Xbox360,
+            }
+        );
+        assert_eq!(pads[&key].mode, EmulationMode::Xbox360);
+        assert_eq!(pads[&key].pad.mode, EmulationMode::Xbox360);
     }
 }
