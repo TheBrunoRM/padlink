@@ -1959,7 +1959,12 @@ pub fn run_client(
 
     // Send an immediate reachability probe so `--host` / manual IP verifies the server
     // right away even if no controllers are plugged in yet.
-    let _ = socket.send(&Packet::encode_discover());
+    if let Err(e) = socket.send(&Packet::encode_discover()) {
+        log_verbose!(
+            &verbose,
+            "[CLIENT] Initial reachability probe to {server_addr} failed: {e}"
+        );
+    }
 
     let initial_mode = EmulationMode::from_ds4_flag(ds4_mode.load(Ordering::Relaxed));
     let dz_note = if deadzone > 0 {

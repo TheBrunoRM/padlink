@@ -847,10 +847,13 @@ pub fn format_raw_di_state(raw: &DiRawState, caps: &DiAxisCaps) -> String {
     if !slots.is_empty() {
         out.push_str(" axes=[");
         for (a_idx, &slot) in slots.iter().enumerate() {
+            let (Some(&raw_val), Some(&range)) = (raw.axes.get(slot), caps.ranges.get(slot)) else {
+                continue;
+            };
             if a_idx > 0 {
                 out.push(',');
             }
-            let val = normalize_axis_signed(raw.axes[slot], caps.ranges[slot]);
+            let val = normalize_axis_signed(raw_val, range);
             let _ = write!(out, "a{a_idx}={val}");
         }
         out.push(']');

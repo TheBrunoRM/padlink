@@ -51,8 +51,10 @@ pub const fn detect_imu_kind(vid: u16, pid: u16) -> Option<ImuDeviceKind> {
 }
 
 #[inline]
-fn read_i16_le(buf: &[u8], offset: usize) -> i16 {
-    i16::from_le_bytes([buf[offset], buf[offset + 1]])
+fn read_i16_le(buf: &[u8], offset: usize) -> Option<i16> {
+    let end = offset.checked_add(2)?;
+    let pair: [u8; 2] = buf.get(offset..end)?.try_into().ok()?;
+    Some(i16::from_le_bytes(pair))
 }
 
 /// Parses a raw HID input report from a DualShock 4, DualSense, or Switch Pro Controller.
@@ -78,14 +80,14 @@ fn parse_ds4_report(report_id: u8, buf: &[u8]) -> Option<ImuReading> {
         _ => return None,
     };
 
-    let touchpad_click = (buf[7 + offset] & 0x02) != 0;
+    let touchpad_click = (*buf.get(7 + offset)? & 0x02) != 0;
     let imu = ImuState {
-        gyro_x: read_i16_le(buf, 13 + offset),
-        gyro_y: read_i16_le(buf, 15 + offset),
-        gyro_z: read_i16_le(buf, 17 + offset),
-        accel_x: read_i16_le(buf, 19 + offset),
-        accel_y: read_i16_le(buf, 21 + offset),
-        accel_z: read_i16_le(buf, 23 + offset),
+        gyro_x: read_i16_le(buf, 13 + offset)?,
+        gyro_y: read_i16_le(buf, 15 + offset)?,
+        gyro_z: read_i16_le(buf, 17 + offset)?,
+        accel_x: read_i16_le(buf, 19 + offset)?,
+        accel_y: read_i16_le(buf, 21 + offset)?,
+        accel_z: read_i16_le(buf, 23 + offset)?,
     };
     Some(ImuReading {
         imu,
@@ -102,14 +104,14 @@ fn parse_dualsense_report(report_id: u8, buf: &[u8]) -> Option<ImuReading> {
         _ => return None,
     };
 
-    let touchpad_click = (buf[10 + offset] & 0x02) != 0;
+    let touchpad_click = (*buf.get(10 + offset)? & 0x02) != 0;
     let imu = ImuState {
-        gyro_x: read_i16_le(buf, 16 + offset),
-        gyro_y: read_i16_le(buf, 18 + offset),
-        gyro_z: read_i16_le(buf, 20 + offset),
-        accel_x: read_i16_le(buf, 22 + offset),
-        accel_y: read_i16_le(buf, 24 + offset),
-        accel_z: read_i16_le(buf, 26 + offset),
+        gyro_x: read_i16_le(buf, 16 + offset)?,
+        gyro_y: read_i16_le(buf, 18 + offset)?,
+        gyro_z: read_i16_le(buf, 20 + offset)?,
+        accel_x: read_i16_le(buf, 22 + offset)?,
+        accel_y: read_i16_le(buf, 24 + offset)?,
+        accel_z: read_i16_le(buf, 26 + offset)?,
     };
     Some(ImuReading {
         imu,
@@ -125,12 +127,12 @@ fn parse_switch_pro_report(report_id: u8, buf: &[u8]) -> Option<ImuReading> {
     }
     let frame_offset = if buf.len() >= 49 { 37 } else { 13 };
 
-    let sw_ax = read_i16_le(buf, frame_offset);
-    let sw_ay = read_i16_le(buf, frame_offset + 2);
-    let sw_az = read_i16_le(buf, frame_offset + 4);
-    let sw_gx = read_i16_le(buf, frame_offset + 6);
-    let sw_gy = read_i16_le(buf, frame_offset + 8);
-    let sw_gz = read_i16_le(buf, frame_offset + 10);
+    let sw_ax = read_i16_le(buf, frame_offset)?;
+    let sw_ay = read_i16_le(buf, frame_offset + 2)?;
+    let sw_az = read_i16_le(buf, frame_offset + 4)?;
+    let sw_gx = read_i16_le(buf, frame_offset + 6)?;
+    let sw_gy = read_i16_le(buf, frame_offset + 8)?;
+    let sw_gz = read_i16_le(buf, frame_offset + 10)?;
 
     // Remap Switch Pro axes (X forward, Y left, Z up; accel 4096 LSB/g) to DS4 axes
     // (X right, Y up, Z toward user; accel 8192 LSB/g).
@@ -252,14 +254,15 @@ impl ImuManager {
 
         let mut buf = [0u8; 128];
         let mut idx = 0;
-        while idx < self.devices.len() {
+        while let Some(dev) = self.devices.get_mut(idx) {
             let mut disconnected = false;
-            let dev = &mut self.devices[idx];
             for _ in 0..MAX_REPORTS_PER_POLL {
                 match dev.device.read(&mut buf) {
                     Ok(0) => break,
                     Ok(n) => {
-                        if let Some(reading) = parse_hid_report(dev.kind, &buf[..n]) {
+                        if let Some(slice) = buf.get(..n)
+                            && let Some(reading) = parse_hid_report(dev.kind, slice)
+                        {
                             dev.latest = reading;
                         }
                     }
@@ -575,5 +578,48 @@ mod tests {
         assert_eq!(parse_hid_report(ImuDeviceKind::DualSense, &[0x31; 28]), None);
         assert_eq!(parse_hid_report(ImuDeviceKind::SwitchPro, &[0x30; 24]), None);
         assert_eq!(parse_hid_report(ImuDeviceKind::SwitchPro, &[0x21; 49]), None);
+    }
+
+    #[test]
+    fn read_i16_le_handles_bounds_and_overflow_safely() {
+        let buf = [0x00, 0x80, 0xFF, 0x7F];
+        assert_eq!(read_i16_le(&buf, 0), Some(i16::MIN));
+        assert_eq!(read_i16_le(&buf, 2), Some(i16::MAX));
+        assert_eq!(read_i16_le(&buf, 3), None);
+        assert_eq!(read_i16_le(&buf, 4), None);
+        assert_eq!(read_i16_le(&buf, usize::MAX), None);
+        assert_eq!(read_i16_le(&[], 0), None);
+    }
+
+    #[test]
+    fn parses_exact_minimum_length_reports_and_switch_pro_saturation() {
+        assert!(parse_hid_report(ImuDeviceKind::DualShock4, &[0x01; 25]).is_some());
+        assert!(parse_hid_report(ImuDeviceKind::DualShock4, &[0x11; 27]).is_some());
+        assert!(parse_hid_report(ImuDeviceKind::DualSense, &[0x01; 28]).is_some());
+        assert!(parse_hid_report(ImuDeviceKind::DualSense, &[0x31; 29]).is_some());
+
+        // 37-byte Switch Pro packet (2 frames, < 49) falls back to frame 0 cleanly
+        // and saturates extreme i16 values without overflowing.
+        let mut two_frame = [0u8; 37];
+        two_frame[0] = 0x30;
+        put_i16_le(&mut two_frame, 13, i16::MAX); // sw_ax * 2 -> i16::MAX
+        put_i16_le(&mut two_frame, 15, i16::MIN); // (-sw_ay) * 2 -> i16::MAX
+        put_i16_le(&mut two_frame, 17, i16::MIN); // sw_az * 2 -> i16::MIN
+        put_i16_le(&mut two_frame, 19, i16::MIN); // -sw_gx -> i16::MAX
+        put_i16_le(&mut two_frame, 21, i16::MIN);
+        put_i16_le(&mut two_frame, 23, i16::MAX);
+
+        let parsed = parse_hid_report(ImuDeviceKind::SwitchPro, &two_frame).unwrap();
+        assert_eq!(
+            parsed.imu,
+            ImuState {
+                gyro_x: i16::MIN,
+                gyro_y: i16::MAX,
+                gyro_z: i16::MAX,
+                accel_x: i16::MAX,
+                accel_y: i16::MIN,
+                accel_z: i16::MAX,
+            }
+        );
     }
 }

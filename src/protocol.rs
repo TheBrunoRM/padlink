@@ -683,5 +683,24 @@ mod tests {
             15,
         );
         assert_eq!(neg.lx, i16::MIN);
+
+        // Extreme diagonal (-32768, -32768) clamps cleanly onto the unit circle (~23170) without overflow/NaN.
+        let diag = apply_stick_deadzone(
+            GamepadState {
+                lx: i16::MIN,
+                ly: i16::MIN,
+                rx: i16::MAX,
+                ry: i16::MAX,
+                ..Default::default()
+            },
+            30,
+        );
+        assert_eq!((diag.lx, diag.ly), (-23170, -23170));
+        assert_eq!((diag.rx, diag.ry), (23170, 23170));
+
+        // Deadzone values above 90% are safely clamped instead of dividing by zero or inverting.
+        let clamped = apply_stick_deadzone(raw, 100);
+        assert_eq!((clamped.lx, clamped.ly), (0, 0));
+        assert_eq!((clamped.rx, clamped.ry), (32767, 0));
     }
 }
