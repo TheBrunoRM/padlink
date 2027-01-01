@@ -14,7 +14,7 @@
   <a href="https://github.com/TheBrunoRM/padwarp/releases/latest"><img src="https://img.shields.io/github/v/release/TheBrunoRM/padwarp?style=flat-square&color=38BDF8" alt="Latest release"></a>
   <a href="https://github.com/TheBrunoRM/padwarp/actions/workflows/build.yml"><img src="https://img.shields.io/github/actions/workflow/status/TheBrunoRM/padwarp/build.yml?branch=main&style=flat-square" alt="CI build"></a>
   <img src="https://img.shields.io/badge/platform-Windows%20%7C%20Linux-818CF8?style=flat-square" alt="Platform">
-  <img src="https://img.shields.io/badge/license-MIT-10B981?style=flat-square" alt="MIT License">
+  <img src="https://img.shields.io/badge/license-GPLv3-10B981?style=flat-square" alt="GPLv3 License">
 </p>
 
 ```text
@@ -53,7 +53,7 @@ A common couch-gaming headache: your gaming PC is in another room streaming via 
 
 **padwarp** solves that exact problem in one tiny Rust binary:
 
-- **Free & MIT open-source** — unlimited controllers, no hardware-locked licenses.
+- **Free & GPLv3 open-source** — unlimited controllers, no hardware-locked licenses.
 - **USB & Bluetooth equally** — works with any controller your client OS exposes, unlike raw USB-over-IP tools.
 - **Cross-platform both ways** — Windows ↔ Linux in any combination (e.g. Steam Deck / Linux laptop → Windows PC, or Windows laptop → Bazzite/Linux PC).
 - **100% offline LAN** — zero telemetry, zero external requests, zero auto-updater.
@@ -62,7 +62,7 @@ A common couch-gaming headache: your gaming PC is in another room streaming via 
 
 | Feature | **padwarp** | VirtualHere | USB/IP (`usbipd-win`) | Moonlight / Steam Link (input-only) |
 | :--- | :---: | :---: | :---: | :---: |
-| Price | **Free (MIT)** | Paid (1 free device) | Free | Free |
+| Price | **Free (GPLv3)** | Paid (1 free device) | Free | Free |
 | Single portable binary | **Yes** | No | No | No |
 | Cross-platform (Win ↔ Linux) | **Yes** | Paid / limited | Partial | Yes |
 | Bluetooth controllers | **Yes** | No (USB only) | No (USB only) | Yes |
@@ -166,4 +166,4 @@ The compiled binary will be at `target/release/padwarp.exe` (Windows) or `target
 
 ## License
 
-[MIT](LICENSE) — © TheBrunoRM
+[GPL-3.0](LICENSE) — © TheBrunoRM
