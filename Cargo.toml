@@ -1,6 +1,6 @@
 [package]
 name = "padwarp"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 description = "Lightweight, low-latency single-binary UDP gamepad forwarder for LAN (Windows ViGEmBus & Linux uinput)"
 license = "MIT"
