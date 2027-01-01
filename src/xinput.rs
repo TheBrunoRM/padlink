@@ -185,31 +185,30 @@ mod win {
         }
     }
 
+    /// Tries loading undocumented `XInputGetStateEx` (ordinal 100) from `xinput1_4.dll`
+    /// so the Guide/Xbox button is forwarded alongside all standard XInput controls.
+    fn load_xinput_get_state_ex() -> (Option<HMODULE>, Option<XInputGetStateExFn>) {
+        let Ok(hmod) = (unsafe { LoadLibraryW(w!("xinput1_4.dll")) }) else {
+            return (None, None);
+        };
+        if hmod.is_invalid() {
+            return (None, None);
+        }
+        let Some(proc) =
+            (unsafe { GetProcAddress(hmod, PCSTR(core::ptr::without_provenance(100))) })
+        else {
+            let _ = unsafe { FreeLibrary(hmod) };
+            return (None, None);
+        };
+        let func = unsafe {
+            core::mem::transmute::<unsafe extern "system" fn() -> isize, XInputGetStateExFn>(proc)
+        };
+        (Some(hmod), Some(func))
+    }
+
     impl XInputManager {
         pub fn new() -> Self {
-            // Try loading undocumented `XInputGetStateEx` (ordinal 100) from `xinput1_4.dll`
-            // so the Guide/Xbox button is forwarded alongside all standard XInput controls.
-            let (xinput_dll, get_state_ex) = unsafe {
-                match LoadLibraryW(w!("xinput1_4.dll")) {
-                    Ok(hmod) if !hmod.is_invalid() => {
-                        let proc = GetProcAddress(hmod, PCSTR(core::ptr::without_provenance(100)));
-                        match proc {
-                            Some(p) => {
-                                let func = core::mem::transmute::<
-                                    unsafe extern "system" fn() -> isize,
-                                    XInputGetStateExFn,
-                                >(p);
-                                (Some(hmod), Some(func))
-                            }
-                            None => {
-                                let _ = FreeLibrary(hmod);
-                                (None, None)
-                            }
-                        }
-                    }
-                    _ => (None, None),
-                }
-            };
+            let (xinput_dll, get_state_ex) = load_xinput_get_state_ex();
 
             Self {
                 xinput_dll,

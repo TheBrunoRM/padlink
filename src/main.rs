@@ -123,11 +123,10 @@ fn read_single_key() -> io::Result<Option<(KeyCode, KeyModifiers)>> {
     let ret = unsafe { libc::poll(&mut pfd, 1, 50) };
     if ret < 0 {
         let err = io::Error::last_os_error();
-        return if err.kind() == io::ErrorKind::Interrupted {
-            Ok(None)
-        } else {
-            Err(err)
-        };
+        if err.kind() == io::ErrorKind::Interrupted {
+            return Ok(None);
+        }
+        return Err(err);
     }
     if ret == 0 {
         return Ok(None);
@@ -165,9 +164,10 @@ fn is_ctrl_c(code: KeyCode, mods: KeyModifiers) -> bool {
 
 fn wait_for_exit_key() {
     log_info("Press any key to exit...");
-    if let Ok(_guard) = RawModeGuard::enter() {
-        while matches!(read_single_key(), Ok(None)) {}
-    }
+    let Ok(_guard) = RawModeGuard::enter() else {
+        return;
+    };
+    while matches!(read_single_key(), Ok(None)) {}
 }
 
 fn reject_port_zero(addr: SocketAddr) -> io::Result<SocketAddr> {
@@ -454,6 +454,22 @@ fn run_client_mode(
     })
 }
 
+fn resolve_mode(cli: &Cli) -> Option<Mode> {
+    if cli.server || cli.bind.is_some() {
+        return Some(Mode::Server);
+    }
+    if cli.client || cli.host.is_some() {
+        return Some(Mode::Client);
+    }
+    match prompt_mode() {
+        Ok(mode) => mode,
+        Err(e) => {
+            eprintln!("Terminal error: {e}");
+            std::process::exit(1);
+        }
+    }
+}
+
 fn main() {
     std::panic::set_hook(Box::new(|info| {
         let _ = disable_raw_mode();
@@ -468,19 +484,8 @@ fn main() {
     let interactive = !cli.server && !cli.client && cli.host.is_none() && cli.bind.is_none();
     INTERACTIVE_SESSION.store(interactive, Ordering::Relaxed);
 
-    let mode = if cli.server || cli.bind.is_some() {
-        Mode::Server
-    } else if cli.client || cli.host.is_some() {
-        Mode::Client
-    } else {
-        match prompt_mode() {
-            Ok(Some(m)) => m,
-            Ok(None) => return,
-            Err(e) => {
-                eprintln!("Terminal error: {e}");
-                std::process::exit(1);
-            }
-        }
+    let Some(mode) = resolve_mode(&cli) else {
+        return;
     };
 
     let running = Arc::new(AtomicBool::new(true));

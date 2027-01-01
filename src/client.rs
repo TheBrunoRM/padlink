@@ -138,25 +138,26 @@ impl<'a> ClientSession<'a> {
     }
 
     fn disconnect_pad(&mut self, key: LocalPadKey) {
-        if let Some(pad) = self.tracked.remove(&key) {
-            #[cfg(not(target_os = "windows"))]
-            if let Some(effect) = pad.rumble_effect {
-                let _ = effect.stop();
-            }
-            let pkt = Packet::encode_disconnect(pad.net_id);
-            let _ = self.socket.send(&pkt);
-            let _ = self.socket.send(&pkt);
-            if pad.backend_tag.is_empty() {
-                log_info(&format!(
-                    "[-] Local pad #{} disconnected: \"{}\"",
-                    pad.net_id, pad.name
-                ));
-            } else {
-                log_info(&format!(
-                    "[-] Local pad #{} {} disconnected: \"{}\"",
-                    pad.net_id, pad.backend_tag, pad.name
-                ));
-            }
+        let Some(pad) = self.tracked.remove(&key) else {
+            return;
+        };
+        #[cfg(not(target_os = "windows"))]
+        if let Some(effect) = pad.rumble_effect {
+            let _ = effect.stop();
+        }
+        let pkt = Packet::encode_disconnect(pad.net_id);
+        let _ = self.socket.send(&pkt);
+        let _ = self.socket.send(&pkt);
+        if pad.backend_tag.is_empty() {
+            log_info(&format!(
+                "[-] Local pad #{} disconnected: \"{}\"",
+                pad.net_id, pad.name
+            ));
+        } else {
+            log_info(&format!(
+                "[-] Local pad #{} {} disconnected: \"{}\"",
+                pad.net_id, pad.backend_tag, pad.name
+            ));
         }
     }
 }
@@ -181,36 +182,38 @@ fn send_pad_state(
     let (should_send, pending_analog) = decide_state_send(state_changed, buttons_changed, elapsed);
     pad.pending_analog = pending_analog;
 
-    if should_send {
-        pad.seq = pad.seq.wrapping_add(1);
-        last_seq_by_net_id[usize::from(pad.net_id)] = pad.seq;
-        let pkt = Packet::encode_state(pad.net_id, pad.seq, new_state);
+    if !should_send {
+        return;
+    }
+
+    pad.seq = pad.seq.wrapping_add(1);
+    last_seq_by_net_id[usize::from(pad.net_id)] = pad.seq;
+    let pkt = Packet::encode_state(pad.net_id, pad.seq, new_state);
+    let _ = socket.send(&pkt);
+    // Redundant instant send on button edges so a dropped UDP packet never leaves a button stuck
+    if buttons_changed {
         let _ = socket.send(&pkt);
-        // Redundant instant send on button edges so a dropped UDP packet never leaves a button stuck
-        if buttons_changed {
-            let _ = socket.send(&pkt);
-        }
+    }
 
-        pad.last_state = new_state;
-        pad.last_sent = now;
+    pad.last_state = new_state;
+    pad.last_sent = now;
 
-        if state_changed {
-            log_verbose(
-                verbose,
-                &format!(
-                    "[TX] pad#{} seq={} btn=0x{:04X} lt={} rt={} L=({},{}) R=({},{})",
-                    pad.net_id,
-                    pad.seq,
-                    new_state.buttons,
-                    new_state.lt,
-                    new_state.rt,
-                    new_state.lx,
-                    new_state.ly,
-                    new_state.rx,
-                    new_state.ry
-                ),
-            );
-        }
+    if state_changed {
+        log_verbose(
+            verbose,
+            &format!(
+                "[TX] pad#{} seq={} btn=0x{:04X} lt={} rt={} L=({},{}) R=({},{})",
+                pad.net_id,
+                pad.seq,
+                new_state.buttons,
+                new_state.lt,
+                new_state.rt,
+                new_state.lx,
+                new_state.ly,
+                new_state.rx,
+                new_state.ry
+            ),
+        );
     }
 }
 
@@ -639,18 +642,20 @@ impl HeartbeatState {
         first_stream_at: Option<Instant>,
         now: Instant,
     ) {
-        if !tracked_empty && !self.server_unreachable_warned {
-            let reference = self.last_server_ack.or(first_stream_at);
-            if let Some(ref_time) = reference
-                && now.duration_since(ref_time) >= SERVER_UNREACHABLE_TIMEOUT
-            {
-                self.server_unreachable_warned = true;
-                log_info(&format!(
-                    "[WARN] No response from server {server_addr} — verify the server is running and UDP port {} is allowed in firewall.",
-                    server_addr.port()
-                ));
-            }
+        if tracked_empty || self.server_unreachable_warned {
+            return;
         }
+        let Some(ref_time) = self.last_server_ack.or(first_stream_at) else {
+            return;
+        };
+        if now.duration_since(ref_time) < SERVER_UNREACHABLE_TIMEOUT {
+            return;
+        }
+        self.server_unreachable_warned = true;
+        log_info(&format!(
+            "[WARN] No response from server {server_addr} — verify the server is running and UDP port {} is allowed in firewall.",
+            server_addr.port()
+        ));
     }
 
     fn reset_if_idle(&mut self, session: &mut ClientSession<'_>) {

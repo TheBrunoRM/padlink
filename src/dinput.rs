@@ -546,6 +546,27 @@ impl ControllerMapping {
         (slot < 8).then_some((raw.axes[slot], caps.ranges[slot]))
     }
 
+    fn eval_axis_button(
+        raw: &DiRawState,
+        caps: &DiAxisCaps,
+        slots: &[usize],
+        index: u8,
+        half: Option<HalfAxis>,
+        inverted: bool,
+    ) -> bool {
+        let Some((val, range)) = Self::resolve_axis(raw, caps, slots, index) else {
+            return false;
+        };
+        let mut s = normalize_axis_signed(val, range);
+        if inverted {
+            s = invert_i16_axis(s);
+        }
+        match half {
+            Some(HalfAxis::Negative) => s < -16384,
+            _ => s > 16384,
+        }
+    }
+
     fn eval_button(src: InputSource, raw: &DiRawState, caps: &DiAxisCaps, slots: &[usize]) -> bool {
         match src {
             InputSource::Button(idx) => raw
@@ -560,19 +581,7 @@ impl ControllerMapping {
                 index,
                 half,
                 inverted,
-            } => {
-                let Some((val, range)) = Self::resolve_axis(raw, caps, slots, index) else {
-                    return false;
-                };
-                let mut s = normalize_axis_signed(val, range);
-                if inverted {
-                    s = invert_i16_axis(s);
-                }
-                match half {
-                    Some(HalfAxis::Negative) => s < -16384,
-                    _ => s > 16384,
-                }
-            }
+            } => Self::eval_axis_button(raw, caps, slots, index, half, inverted),
         }
     }
 
@@ -620,29 +629,28 @@ impl ControllerMapping {
         slots: &[usize],
         invert_default: bool,
     ) -> i16 {
-        match src {
-            InputSource::Axis {
-                index,
-                half,
-                inverted,
-            } => {
-                let Some((val, range)) = Self::resolve_axis(raw, caps, slots, index) else {
-                    return 0;
-                };
-                let mut s = match half {
-                    None => normalize_axis_signed(val, range),
-                    Some(h) => {
-                        let mag = normalize_axis_trigger(val, range, Some(h), false);
-                        ((f64::from(mag) / 255.0) * 32767.0).round() as i16
-                    }
-                };
-                if invert_default ^ inverted {
-                    s = invert_i16_axis(s);
-                }
-                s
+        let InputSource::Axis {
+            index,
+            half,
+            inverted,
+        } = src
+        else {
+            return 0;
+        };
+        let Some((val, range)) = Self::resolve_axis(raw, caps, slots, index) else {
+            return 0;
+        };
+        let mut s = match half {
+            None => normalize_axis_signed(val, range),
+            Some(h) => {
+                let mag = normalize_axis_trigger(val, range, Some(h), false);
+                ((f64::from(mag) / 255.0) * 32767.0).round() as i16
             }
-            _ => 0,
+        };
+        if invert_default ^ inverted {
+            s = invert_i16_axis(s);
         }
+        s
     }
 
     /// Maps a raw DirectInput state into `padwarp`'s XInput-convention `GamepadState`.
@@ -1340,15 +1348,11 @@ mod win {
                 )
             };
             if let Err(e) = create_res {
-                if !hwnd.is_invalid() {
-                    let _ = unsafe { DestroyWindow(hwnd) };
-                }
+                let _ = unsafe { DestroyWindow(hwnd) };
                 return Err(format!("DirectInput8Create failed: {e}"));
             }
             if raw_di.is_null() {
-                if !hwnd.is_invalid() {
-                    let _ = unsafe { DestroyWindow(hwnd) };
-                }
+                let _ = unsafe { DestroyWindow(hwnd) };
                 return Err("DirectInput8Create returned a null interface pointer".to_string());
             }
 
@@ -1473,61 +1477,55 @@ mod win {
             DiEnumDiff { added, removed }
         }
 
+        fn read_di_state_once(
+            device: &IDirectInputDevice8W,
+            js: &mut DIJOYSTATE,
+        ) -> windows::core::Result<()> {
+            if let Err(e) = unsafe { device.Poll() }
+                && (e.code() == DIERR_INPUTLOST || e.code() == DIERR_NOTACQUIRED)
+            {
+                unsafe { device.Acquire()? };
+                let _ = unsafe { device.Poll() };
+            }
+            let state_size = size_of::<DIJOYSTATE>() as u32;
+            unsafe { device.GetDeviceState(state_size, (js as *mut DIJOYSTATE).cast::<c_void>()) }
+        }
+
+        fn read_di_state(
+            device: &IDirectInputDevice8W,
+            js: &mut DIJOYSTATE,
+        ) -> windows::core::Result<()> {
+            let Err(e) = Self::read_di_state_once(device, js) else {
+                return Ok(());
+            };
+            if e.code() != DIERR_INPUTLOST && e.code() != DIERR_NOTACQUIRED {
+                return Err(e);
+            }
+            unsafe { device.Acquire()? };
+            Self::read_di_state_once(device, js)
+        }
+
+        fn map_di_state(dev: &DiDevice, js: &DIJOYSTATE) -> GamepadState {
+            let raw = joystate_to_raw(js, dev.pov_count);
+            dev.mapping.as_ref().map_or_else(
+                || map_generic_fallback(&raw, &dev.caps),
+                |mapping| mapping.apply(&raw, &dev.caps),
+            )
+        }
+
         pub fn poll_device(&mut self, guid: RawGuid) -> PollOutcome {
+            let Some(dev) = self.devices.get(&guid) else {
+                return PollOutcome::Disconnected;
+            };
             let mut js = DIJOYSTATE {
                 rgdwPOV: [u32::MAX; 4],
                 ..Default::default()
             };
-            let state_size = size_of::<DIJOYSTATE>() as u32;
-            let unplugged = HRESULT(DIERR_UNPLUGGED);
-
-            let outcome = {
-                let Some(dev) = self.devices.get(&guid) else {
-                    return PollOutcome::Disconnected;
-                };
-
-                let mut read_once = || -> windows::core::Result<()> {
-                    if let Err(e) = unsafe { dev.device.Poll() }
-                        && (e.code() == DIERR_INPUTLOST || e.code() == DIERR_NOTACQUIRED)
-                    {
-                        unsafe { dev.device.Acquire()? };
-                        let _ = unsafe { dev.device.Poll() };
-                    }
-                    unsafe {
-                        dev.device.GetDeviceState(
-                            state_size,
-                            (&mut js as *mut DIJOYSTATE).cast::<c_void>(),
-                        )
-                    }
-                };
-
-                let result = match read_once() {
-                    Ok(()) => Ok(()),
-                    Err(e) if e.code() == DIERR_INPUTLOST || e.code() == DIERR_NOTACQUIRED => {
-                        if let Err(acq_err) = unsafe { dev.device.Acquire() } {
-                            Err(acq_err)
-                        } else {
-                            read_once()
-                        }
-                    }
-                    Err(e) => Err(e),
-                };
-
-                match result {
-                    Ok(()) => {
-                        let raw = joystate_to_raw(&js, dev.pov_count);
-                        let state = if let Some(ref mapping) = dev.mapping {
-                            mapping.apply(&raw, &dev.caps)
-                        } else {
-                            map_generic_fallback(&raw, &dev.caps)
-                        };
-                        PollOutcome::State(state)
-                    }
-                    Err(e) if e.code() == unplugged => PollOutcome::Disconnected,
-                    Err(_) => PollOutcome::TransientSkip,
-                }
+            let outcome = match Self::read_di_state(&dev.device, &mut js) {
+                Ok(()) => PollOutcome::State(Self::map_di_state(dev, &js)),
+                Err(e) if e.code() == HRESULT(DIERR_UNPLUGGED) => PollOutcome::Disconnected,
+                Err(_) => PollOutcome::TransientSkip,
             };
-
             if matches!(outcome, PollOutcome::Disconnected) {
                 self.devices.remove(&guid);
             }

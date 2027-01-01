@@ -53,28 +53,26 @@ fn local_lan_ipv4s() -> Vec<Ipv4Addr> {
     ips
 }
 
+fn format_bind_error(bind_ip: Ipv4Addr, port: u16, e: &io::Error) -> String {
+    match e.kind() {
+        io::ErrorKind::AddrInUse => format!(
+            "UDP {bind_ip}:{port} is already in use — is another padwarp server already running? Try --port <other>."
+        ),
+        io::ErrorKind::AddrNotAvailable => format!(
+            "Cannot bind to {bind_ip}:{port} — that IPv4 address is not assigned to any local network interface."
+        ),
+        io::ErrorKind::PermissionDenied => format!(
+            "Permission denied binding UDP {bind_ip}:{port}. Try a port above 1024 with --port <port>."
+        ),
+        _ => format!("Failed to bind UDP {bind_ip}:{port}: {e}"),
+    }
+}
+
 fn bind_server_socket(
     bind_ip: Ipv4Addr,
     port: u16,
 ) -> Result<UdpSocket, Box<dyn std::error::Error>> {
-    match UdpSocket::bind((bind_ip, port)) {
-        Ok(socket) => Ok(socket),
-        Err(e) => {
-            let msg = match e.kind() {
-                io::ErrorKind::AddrInUse => format!(
-                    "UDP {bind_ip}:{port} is already in use — is another padwarp server already running? Try --port <other>."
-                ),
-                io::ErrorKind::AddrNotAvailable => format!(
-                    "Cannot bind to {bind_ip}:{port} — that IPv4 address is not assigned to any local network interface."
-                ),
-                io::ErrorKind::PermissionDenied => format!(
-                    "Permission denied binding UDP {bind_ip}:{port}. Try a port above 1024 with --port <port>."
-                ),
-                _ => format!("Failed to bind UDP {bind_ip}:{port}: {e}"),
-            };
-            Err(msg.into())
-        }
-    }
+    UdpSocket::bind((bind_ip, port)).map_err(|e| format_bind_error(bind_ip, port, &e).into())
 }
 
 fn is_stale_post_disconnect(
@@ -393,14 +391,22 @@ impl Server {
         }
     }
 
+    fn is_blocked_by_disconnect_grace(&mut self, key: PadKey, seq: u16, now: Instant) -> bool {
+        let Some(&(last_seq, disconnected_at)) = self.recently_disconnected.get(&key) else {
+            return false;
+        };
+        if is_stale_post_disconnect(seq, last_seq, disconnected_at, now) {
+            return true;
+        }
+        self.recently_disconnected.remove(&key);
+        false
+    }
+
     fn create_pad(&mut self, key: PadKey, seq: u16, state: GamepadState, now: Instant) {
         let (src, controller_id) = key;
 
-        if let Some(&(last_seq, disconnected_at)) = self.recently_disconnected.get(&key) {
-            if is_stale_post_disconnect(seq, last_seq, disconnected_at, now) {
-                return;
-            }
-            self.recently_disconnected.remove(&key);
+        if self.is_blocked_by_disconnect_grace(key, seq, now) {
+            return;
         }
 
         if self.pads.len() >= MAX_PADS {

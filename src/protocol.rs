@@ -179,81 +179,72 @@ impl Packet {
         ]
     }
 
+    fn check_version(found: u8) -> Result<(), DecodeError> {
+        if found == PROTOCOL_VERSION {
+            Ok(())
+        } else {
+            Err(DecodeError::VersionMismatch { found })
+        }
+    }
+
+    fn decode_offer(buf: &[u8]) -> Result<Self, DecodeError> {
+        if buf.len() < 7 {
+            return Err(DecodeError::Invalid);
+        }
+        Self::check_version(buf[5])?;
+        let len = buf[6] as usize;
+        if buf.len() < 7 + len {
+            return Err(DecodeError::Invalid);
+        }
+        let hostname = String::from_utf8_lossy(&buf[7..7 + len]).into_owned();
+        Ok(Self::Offer { hostname })
+    }
+
+    fn decode_state(buf: &[u8]) -> Result<Self, DecodeError> {
+        if buf.len() < STATE_PACKET_LEN {
+            return Err(DecodeError::Invalid);
+        }
+        Ok(Self::State {
+            controller_id: buf[5],
+            seq: u16::from_le_bytes([buf[6], buf[7]]),
+            state: GamepadState {
+                buttons: u16::from_le_bytes([buf[8], buf[9]]),
+                lt: buf[10],
+                rt: buf[11],
+                lx: i16::from_le_bytes([buf[12], buf[13]]),
+                ly: i16::from_le_bytes([buf[14], buf[15]]),
+                rx: i16::from_le_bytes([buf[16], buf[17]]),
+                ry: i16::from_le_bytes([buf[18], buf[19]]),
+            },
+        })
+    }
+
+    fn decode_rumble(buf: &[u8]) -> Result<Self, DecodeError> {
+        if buf.len() < RUMBLE_PACKET_LEN {
+            return Err(DecodeError::Invalid);
+        }
+        Ok(Self::Rumble {
+            controller_id: buf[5],
+            rumble: RumbleState {
+                large: buf[6],
+                small: buf[7],
+            },
+        })
+    }
+
     pub fn decode_checked(buf: &[u8]) -> Result<Self, DecodeError> {
         if buf.len() < 6 || buf[0..4] != MAGIC {
             return Err(DecodeError::Invalid);
         }
         match buf[4] {
-            MSG_DISCOVER => {
-                if buf[5] == PROTOCOL_VERSION {
-                    Ok(Self::Discover)
-                } else {
-                    Err(DecodeError::VersionMismatch { found: buf[5] })
-                }
-            }
-            MSG_OFFER => {
-                if buf.len() < 7 {
-                    return Err(DecodeError::Invalid);
-                }
-                if buf[5] != PROTOCOL_VERSION {
-                    return Err(DecodeError::VersionMismatch { found: buf[5] });
-                }
-                let len = buf[6] as usize;
-                if buf.len() < 7 + len {
-                    return Err(DecodeError::Invalid);
-                }
-                let hostname = String::from_utf8_lossy(&buf[7..7 + len]).into_owned();
-                Ok(Self::Offer { hostname })
-            }
-            MSG_STATE => {
-                if buf.len() < STATE_PACKET_LEN {
-                    return Err(DecodeError::Invalid);
-                }
-                let controller_id = buf[5];
-                let seq = u16::from_le_bytes([buf[6], buf[7]]);
-                let buttons = u16::from_le_bytes([buf[8], buf[9]]);
-                let lt = buf[10];
-                let rt = buf[11];
-                let lx = i16::from_le_bytes([buf[12], buf[13]]);
-                let ly = i16::from_le_bytes([buf[14], buf[15]]);
-                let rx = i16::from_le_bytes([buf[16], buf[17]]);
-                let ry = i16::from_le_bytes([buf[18], buf[19]]);
-                Ok(Self::State {
-                    controller_id,
-                    seq,
-                    state: GamepadState {
-                        buttons,
-                        lt,
-                        rt,
-                        lx,
-                        ly,
-                        rx,
-                        ry,
-                    },
-                })
-            }
+            MSG_DISCOVER => Self::check_version(buf[5]).map(|()| Self::Discover),
+            MSG_OFFER => Self::decode_offer(buf),
+            MSG_STATE => Self::decode_state(buf),
             MSG_DISCONNECT => Ok(Self::Disconnect {
                 controller_id: buf[5],
             }),
-            MSG_RUMBLE => {
-                if buf.len() < RUMBLE_PACKET_LEN {
-                    return Err(DecodeError::Invalid);
-                }
-                Ok(Self::Rumble {
-                    controller_id: buf[5],
-                    rumble: RumbleState {
-                        large: buf[6],
-                        small: buf[7],
-                    },
-                })
-            }
-            MSG_ACK => {
-                if buf[5] == PROTOCOL_VERSION {
-                    Ok(Self::Ack)
-                } else {
-                    Err(DecodeError::VersionMismatch { found: buf[5] })
-                }
-            }
+            MSG_RUMBLE => Self::decode_rumble(buf),
+            MSG_ACK => Self::check_version(buf[5]).map(|()| Self::Ack),
             _ => Err(DecodeError::Invalid),
         }
     }
