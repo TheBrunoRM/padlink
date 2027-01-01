@@ -27,15 +27,23 @@
 
 ## Download
 
-Grab the single portable executable from **[GitHub Releases](https://github.com/TheBrunoRM/padwarp/releases/latest)** — the **same binary** works as both Server and Client:
+### Windows (Winget)
 
-- **Windows:** `padwarp-windows-x86_64.exe`
-- **Linux:** `padwarp-linux-x86_64` (`chmod +x padwarp-linux-x86_64`)
+```powershell
+winget install TheBrunoRM.PadWarp
+```
+
+### Direct archives (GitHub Releases)
+
+Grab the portable release archive from **[GitHub Releases](https://github.com/TheBrunoRM/padwarp/releases/latest)** — the **same binary** works as both Server and Client:
+
+- **Windows:** `padwarp-windows-x86_64.zip` — extract and run `padwarp.exe`
+- **Linux:** `padwarp-linux-x86_64.tar.gz` — `tar -xzf padwarp-linux-x86_64.tar.gz && ./padwarp` *(executable bit preserved)*
 - **Checksums:** `SHA256SUMS.txt` (generated automatically on every release)
 
 > **Windows SmartScreen note:** Pre-built binaries are unsigned hobby builds compiled directly from this source code by GitHub Actions. If SmartScreen prompts, click **More info → Run anyway** (or verify against `SHA256SUMS.txt` / build from source below).
 
-*(Package managers: Winget submission `TheBrunoRM.PadWarp` and AUR package `padwarp-bin` are being added — until live, use the direct release binary above.)*
+*(Arch Linux AUR package `padwarp-bin` is coming soon — until live, use the `.tar.gz` archive above or build from source.)*
 
 ---
 

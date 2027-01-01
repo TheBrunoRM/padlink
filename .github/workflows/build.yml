@@ -25,11 +25,11 @@ jobs:
           - name: linux-x86_64
             os: ubuntu-latest
             bin: padwarp
-            asset: padwarp-linux-x86_64
+            archive: padwarp-linux-x86_64.tar.gz
           - name: windows-x86_64
             os: windows-latest
             bin: padwarp.exe
-            asset: padwarp-windows-x86_64.exe
+            archive: padwarp-windows-x86_64.zip
 
     steps:
       - name: Checkout repository
@@ -56,17 +56,30 @@ jobs:
       - name: Build release binary
         run: cargo build --locked --release
 
-      - name: Stage release binary
+      - name: Package Linux archive
+        if: matrix.os == 'ubuntu-latest'
         shell: bash
         run: |
-          mkdir -p dist
-          cp "target/release/${{ matrix.bin }}" "dist/${{ matrix.asset }}"
+          mkdir -p stage dist
+          cp "target/release/${{ matrix.bin }}" "stage/${{ matrix.bin }}"
+          chmod +x "stage/${{ matrix.bin }}"
+          cp LICENSE stage/LICENSE
+          tar -czf "dist/${{ matrix.archive }}" -C stage "${{ matrix.bin }}" LICENSE
+
+      - name: Package Windows archive
+        if: matrix.os == 'windows-latest'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path stage, dist | Out-Null
+          Copy-Item "target/release/${{ matrix.bin }}" "stage/${{ matrix.bin }}"
+          Copy-Item LICENSE "stage/LICENSE"
+          Compress-Archive -Path "stage/${{ matrix.bin }}", "stage/LICENSE" -DestinationPath "dist/${{ matrix.archive }}" -Force
 
       - name: Upload build artifact
         uses: actions/upload-artifact@v4
         with:
-          name: ${{ matrix.asset }}
-          path: dist/${{ matrix.asset }}
+          name: ${{ matrix.archive }}
+          path: dist/${{ matrix.archive }}
           retention-days: 14
 
   release-tag:
@@ -82,7 +95,7 @@ jobs:
           merge-multiple: true
 
       - name: Generate SHA256SUMS.txt
-        run: cd dist && sha256sum * > SHA256SUMS.txt && cat SHA256SUMS.txt
+        run: cd dist && sha256sum padwarp-* > SHA256SUMS.txt && cat SHA256SUMS.txt
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
@@ -103,7 +116,7 @@ jobs:
           merge-multiple: true
 
       - name: Generate SHA256SUMS.txt
-        run: cd dist && sha256sum * > SHA256SUMS.txt && cat SHA256SUMS.txt
+        run: cd dist && sha256sum padwarp-* > SHA256SUMS.txt && cat SHA256SUMS.txt
 
       - name: Update Nightly Release
         uses: softprops/action-gh-release@v2
@@ -115,3 +128,15 @@ jobs:
           prerelease: true
           make_latest: false
           files: dist/*
+
+      - name: Prune stale nightly assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mapfile -t remote_assets < <(gh release view nightly --repo "${{ github.repository }}" --json assets --jq '.assets[].name')
+          for asset in "${remote_assets[@]}"; do
+            if [ ! -f "dist/$asset" ]; then
+              echo "Removing stale nightly asset: $asset"
+              gh release delete-asset nightly "$asset" --repo "${{ github.repository }}" --yes
+            fi
+          done
