@@ -530,6 +530,20 @@ fn next_event_filtered(gilrs: &mut Gilrs, mut blocking_timeout: Option<Duration>
     None
 }
 
+/// Returns `true` for discrete button and D-pad transitions that must be flushed
+/// immediately rather than coalesced across a drained event batch, preserving fast
+/// fighting-game motion inputs (e.g. quarter-circle forward).
+#[cfg(not(target_os = "windows"))]
+#[inline]
+fn is_discrete_event(event: &EventType) -> bool {
+    matches!(
+        event,
+        EventType::ButtonPressed(..)
+            | EventType::ButtonReleased(..)
+            | EventType::AxisChanged(Axis::DPadX | Axis::DPadY, ..)
+    )
+}
+
 fn log_waiting_hint() {
     #[cfg(target_os = "windows")]
     log_info(
@@ -969,8 +983,24 @@ fn run_client_gilrs(
                 EventType::Disconnected => {
                     session.disconnect_pad(LocalPadKey::Gilrs(id));
                 }
-                _ => {
-                    dirty_ids.insert(id);
+                ev_type => {
+                    let key = LocalPadKey::Gilrs(id);
+                    if is_discrete_event(&ev_type) {
+                        if let Some(pad) = session.tracked.get_mut(&key) {
+                            let new_state = read_gamepad_state(&gilrs.gamepad(id));
+                            send_pad_state(
+                                session.socket,
+                                pad,
+                                &mut session.last_seq_by_net_id,
+                                session.verbose,
+                                new_state,
+                                Instant::now(),
+                            );
+                        }
+                        dirty_ids.remove(&id);
+                    } else {
+                        dirty_ids.insert(id);
+                    }
                 }
             }
             events_this_tick += 1;
@@ -1171,5 +1201,41 @@ mod tests {
             compute_event_wait_timeout(EVENT_WAIT_TIMEOUT, [Duration::from_millis(10)]),
             None
         );
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[test]
+    fn is_discrete_event_classifies_buttons_and_dpad_axes() {
+        // SAFETY: gilrs::ev::Code wraps a POD evdev (kind, code) pair on Linux/non-Windows
+        // and is never inspected by is_discrete_event.
+        let dummy: gilrs::ev::Code = unsafe { std::mem::zeroed() };
+        assert!(is_discrete_event(&EventType::ButtonPressed(
+            Button::DPadDown,
+            dummy
+        )));
+        assert!(is_discrete_event(&EventType::ButtonReleased(
+            Button::DPadRight,
+            dummy
+        )));
+        assert!(is_discrete_event(&EventType::AxisChanged(
+            Axis::DPadX,
+            1.0,
+            dummy
+        )));
+        assert!(is_discrete_event(&EventType::AxisChanged(
+            Axis::DPadY,
+            -1.0,
+            dummy
+        )));
+        assert!(!is_discrete_event(&EventType::AxisChanged(
+            Axis::LeftStickX,
+            0.5,
+            dummy
+        )));
+        assert!(!is_discrete_event(&EventType::ButtonChanged(
+            Button::RightTrigger2,
+            0.5,
+            dummy
+        )));
     }
 }
