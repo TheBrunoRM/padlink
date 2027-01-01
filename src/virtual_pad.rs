@@ -312,6 +312,7 @@ mod backend {
             Ok(VirtualPad {
                 device,
                 ff: LinuxFfState::default(),
+                ff_events_buf: Vec::with_capacity(16),
             })
         }
     }
@@ -319,6 +320,7 @@ mod backend {
     pub struct VirtualPad {
         device: VirtualDevice,
         ff: LinuxFfState,
+        ff_events_buf: Vec<evdev::uinput::UInputEvent>,
     }
 
     impl VirtualPad {
@@ -389,14 +391,24 @@ mod backend {
         /// the batch, if any.
         fn poll_ff_batch(&mut self, now: Instant) -> Option<Option<RumbleState>> {
             // WouldBlock (no more events) and real errors both end the poll cycle.
-            let pending: Vec<_> = self.device.fetch_events().ok()?.collect();
-            if pending.is_empty() {
+            // Move the reusable buffer out briefly so `self.handle_ff_event` can borrow
+            // `self` mutably without reallocating a `Vec` on every poll.
+            let mut buf = std::mem::take(&mut self.ff_events_buf);
+            buf.clear();
+            let Ok(events) = self.device.fetch_events() else {
+                self.ff_events_buf = buf;
+                return None;
+            };
+            buf.extend(events);
+            if buf.is_empty() {
+                self.ff_events_buf = buf;
                 return None;
             }
             let mut latest = None;
-            for ev in pending {
+            for ev in buf.drain(..) {
                 latest = self.handle_ff_event(ev, now).or(latest);
             }
+            self.ff_events_buf = buf;
             Some(latest)
         }
 

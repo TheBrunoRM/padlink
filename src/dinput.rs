@@ -1952,4 +1952,29 @@ mod tests {
         let state = db.map_state(guid, &raw, &DiAxisCaps::default());
         assert_eq!(state.buttons, BTN_A);
     }
+
+    #[test]
+    fn resolve_axis_guards_out_of_bounds_slots_without_panicking() {
+        let mut raw = DiRawState::default();
+        raw.axes[0] = 4321;
+        let caps = DiAxisCaps::default();
+
+        assert_eq!(
+            ControllerMapping::resolve_axis(&raw, &caps, &[0, 8, usize::MAX], 0),
+            Some((4321, DiAxisRange::DEFAULT))
+        );
+        assert_eq!(
+            ControllerMapping::resolve_axis(&raw, &caps, &[0, 8, usize::MAX], 1),
+            None
+        );
+        assert_eq!(
+            ControllerMapping::resolve_axis(&raw, &caps, &[0, 8, usize::MAX], 2),
+            None
+        );
+        assert_eq!(
+            ControllerMapping::resolve_axis(&raw, &caps, &[8, 99], 0),
+            None
+        );
+        assert_eq!(ControllerMapping::resolve_axis(&raw, &caps, &[0], 5), None);
+    }
 }

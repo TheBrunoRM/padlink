@@ -1,10 +1,10 @@
-use crate::log::{log_info, log_verbose};
+use crate::log::{UdpTxMonitor, log_info, log_verbose, maybe_log_throttled};
 use crate::protocol::{
     DecodeError, GamepadState, PROTOCOL_VERSION, Packet, RumbleState, is_newer_seq,
 };
 use crate::virtual_pad::{VirtualPad, VirtualPadBus};
 use if_addrs::IfAddr;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
 use std::sync::Arc;
@@ -91,20 +91,17 @@ fn should_send_ack(last_ack: Option<Instant>, now: Instant) -> bool {
 fn maybe_send_ack(
     socket: &UdpSocket,
     client_last_ack: &mut HashMap<SocketAddr, Instant>,
+    tx_monitor: &mut UdpTxMonitor,
     src: SocketAddr,
     now: Instant,
 ) {
     if should_send_ack(client_last_ack.get(&src).copied(), now) {
-        let _ = socket.send_to(&Packet::encode_ack(), src);
+        tx_monitor.record_result(
+            socket.send_to(&Packet::encode_ack(), src),
+            WARN_LOG_COOLDOWN,
+            "UDP ACK send error",
+        );
         client_last_ack.insert(src, now);
-    }
-}
-
-fn maybe_log_throttled(last_warn: &mut Option<Instant>, msg: &str) {
-    let now = Instant::now();
-    if last_warn.is_none_or(|t| now.duration_since(t) >= WARN_LOG_COOLDOWN) {
-        *last_warn = Some(now);
-        log_info(msg);
     }
 }
 
@@ -181,6 +178,7 @@ fn neutralize_silent_pad(
 fn forward_pad_rumble(
     socket: &UdpSocket,
     verbose: &AtomicBool,
+    tx_monitor: &mut UdpTxMonitor,
     key: PadKey,
     active: &mut ActivePad,
     now: Instant,
@@ -193,7 +191,11 @@ fn forward_pad_rumble(
         {
             active.last_rumble_sent = now;
             let pkt = Packet::encode_rumble(controller_id, active.last_rumble);
-            let _ = socket.send_to(&pkt, client_addr);
+            tx_monitor.record_result(
+                socket.send_to(&pkt, client_addr),
+                WARN_LOG_COOLDOWN,
+                "UDP rumble send error",
+            );
         }
         return;
     };
@@ -201,10 +203,18 @@ fn forward_pad_rumble(
     active.last_rumble = rumble;
     active.last_rumble_sent = now;
     let pkt = Packet::encode_rumble(controller_id, rumble);
-    let _ = socket.send_to(&pkt, client_addr);
+    tx_monitor.record_result(
+        socket.send_to(&pkt, client_addr),
+        WARN_LOG_COOLDOWN,
+        "UDP rumble send error",
+    );
     // Double-send rumble-off packets so motors never get stuck if UDP drops a packet
     if rumble.large == 0 && rumble.small == 0 {
-        let _ = socket.send_to(&pkt, client_addr);
+        tx_monitor.record_result(
+            socket.send_to(&pkt, client_addr),
+            WARN_LOG_COOLDOWN,
+            "UDP rumble send error",
+        );
     }
     log_verbose!(
         verbose,
@@ -224,8 +234,10 @@ struct Server {
     failed_creates: HashMap<PadKey, Instant>,
     recently_disconnected: HashMap<PadKey, (u16, Instant)>,
     client_last_ack: HashMap<SocketAddr, Instant>,
+    active_clients_buf: HashSet<SocketAddr>,
     expired_buf: Vec<PadKey>,
     bus_needs_reconnect: bool,
+    tx_monitor: UdpTxMonitor,
     last_recv_warn: Option<Instant>,
     last_mismatch_warn: Option<Instant>,
     last_limit_warn: Option<Instant>,
@@ -233,7 +245,13 @@ struct Server {
 
 impl Server {
     fn ack(&mut self, src: SocketAddr, now: Instant) {
-        maybe_send_ack(&self.socket, &mut self.client_last_ack, src, now);
+        maybe_send_ack(
+            &self.socket,
+            &mut self.client_last_ack,
+            &mut self.tx_monitor,
+            src,
+            now,
+        );
     }
 
     fn handle_recv(&mut self, buf: &[u8], src: SocketAddr) {
@@ -248,11 +266,10 @@ impl Server {
                 self.handle_disconnect((src, controller_id));
             }
             Ok(Packet::Offer { .. } | Packet::Rumble { .. } | Packet::Ack) => {}
-            Err(DecodeError::VersionMismatch { found }) => maybe_log_throttled(
+            Err(DecodeError::VersionMismatch { found }) => maybe_log_throttled!(
                 &mut self.last_mismatch_warn,
-                &format!(
-                    "[WARN] Client {src} uses protocol v{found}, but this server uses v{PROTOCOL_VERSION}. Update both machines from {RELEASES_URL}"
-                ),
+                WARN_LOG_COOLDOWN,
+                "[WARN] Client {src} uses protocol v{found}, but this server uses v{PROTOCOL_VERSION}. Update both machines from {RELEASES_URL}"
             ),
             Err(DecodeError::Invalid) => {}
         }
@@ -269,15 +286,20 @@ impl Server {
                 | io::ErrorKind::Interrupted
         );
         if !benign {
-            maybe_log_throttled(
+            maybe_log_throttled!(
                 &mut self.last_recv_warn,
-                &format!("[WARN] UDP recv error: {e}"),
+                WARN_LOG_COOLDOWN,
+                "[WARN] UDP recv error: {e}"
             );
         }
     }
 
-    fn handle_discover(&self, src: SocketAddr) {
-        let _ = self.socket.send_to(&self.offer_packet, src);
+    fn handle_discover(&mut self, src: SocketAddr) {
+        self.tx_monitor.record_result(
+            self.socket.send_to(&self.offer_packet, src),
+            WARN_LOG_COOLDOWN,
+            "UDP discovery offer send error",
+        );
         log_verbose!(
             &self.verbose,
             "[DISCOVER] Replied to {src} with offer \"{}\"",
@@ -416,11 +438,10 @@ impl Server {
         }
 
         if self.pads.len() >= MAX_PADS {
-            maybe_log_throttled(
+            maybe_log_throttled!(
                 &mut self.last_limit_warn,
-                &format!(
-                    "[WARN] Maximum virtual pad limit ({MAX_PADS}) reached; ignoring pad #{controller_id} from {src}."
-                ),
+                WARN_LOG_COOLDOWN,
+                "[WARN] Maximum virtual pad limit ({MAX_PADS}) reached; ignoring pad #{controller_id} from {src}."
             );
             return;
         }
@@ -490,7 +511,14 @@ impl Server {
 
     fn forward_rumble(&mut self, now: Instant) {
         for (&key, active) in &mut self.pads {
-            forward_pad_rumble(&self.socket, &self.verbose, key, active, now);
+            forward_pad_rumble(
+                &self.socket,
+                &self.verbose,
+                &mut self.tx_monitor,
+                key,
+                active,
+                now,
+            );
         }
     }
 
@@ -522,9 +550,12 @@ impl Server {
             ));
         }
 
-        let pads = &self.pads;
+        self.active_clients_buf.clear();
+        self.active_clients_buf
+            .extend(self.pads.keys().map(|&(src, _)| src));
+        let active_clients = &self.active_clients_buf;
         self.client_last_ack
-            .retain(|addr, _| pads.keys().any(|(src, _)| src == addr));
+            .retain(|addr, _| active_clients.contains(addr));
     }
 }
 
@@ -558,8 +589,10 @@ pub fn run_server(
         failed_creates: HashMap::with_capacity(4),
         recently_disconnected: HashMap::with_capacity(4),
         client_last_ack: HashMap::with_capacity(4),
+        active_clients_buf: HashSet::with_capacity(8),
         expired_buf: Vec::with_capacity(4),
         bus_needs_reconnect: false,
+        tx_monitor: UdpTxMonitor::default(),
         last_recv_warn: None,
         last_mismatch_warn: None,
         last_limit_warn: None,

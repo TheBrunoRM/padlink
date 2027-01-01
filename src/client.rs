@@ -1,4 +1,4 @@
-use crate::log::{log_info, log_verbose};
+use crate::log::{UdpTxMonitor, log_info, log_verbose, maybe_log_throttled};
 use crate::protocol::*;
 #[cfg(not(target_os = "windows"))]
 use gilrs::ev::AxisOrBtn;
@@ -84,6 +84,7 @@ struct ClientSession<'a> {
     last_seq_by_net_id: [u16; 256],
     first_stream_at: Option<Instant>,
     verbose: &'a AtomicBool,
+    tx_monitor: UdpTxMonitor,
 }
 
 impl<'a> ClientSession<'a> {
@@ -94,6 +95,7 @@ impl<'a> ClientSession<'a> {
             last_seq_by_net_id: [0u16; 256],
             first_stream_at: None,
             verbose,
+            tx_monitor: UdpTxMonitor::default(),
         }
     }
 
@@ -112,7 +114,11 @@ impl<'a> ClientSession<'a> {
             None => 1,
         };
         let pkt = Packet::encode_state(net_id, seq, state);
-        let _ = self.socket.send(&pkt);
+        self.tx_monitor.record_result(
+            self.socket.send(&pkt),
+            WARN_LOG_COOLDOWN,
+            "UDP state send error",
+        );
         self.first_stream_at.get_or_insert_with(Instant::now);
         if meta.backend_tag.is_empty() {
             log_info(&format!(
@@ -151,8 +157,16 @@ impl<'a> ClientSession<'a> {
             let _ = effect.stop();
         }
         let pkt = Packet::encode_disconnect(pad.net_id);
-        let _ = self.socket.send(&pkt);
-        let _ = self.socket.send(&pkt);
+        self.tx_monitor.record_result(
+            self.socket.send(&pkt),
+            WARN_LOG_COOLDOWN,
+            "UDP disconnect send error",
+        );
+        self.tx_monitor.record_result(
+            self.socket.send(&pkt),
+            WARN_LOG_COOLDOWN,
+            "UDP disconnect send error",
+        );
         if pad.backend_tag.is_empty() {
             log_info(&format!(
                 "[-] Local pad #{} disconnected: \"{}\"",
@@ -173,6 +187,7 @@ fn send_pad_state(
     socket: &UdpSocket,
     pad: &mut TrackedPad,
     last_seq_by_net_id: &mut [u16; 256],
+    tx_monitor: &mut UdpTxMonitor,
     verbose: &AtomicBool,
     new_state: GamepadState,
     now: Instant,
@@ -196,10 +211,10 @@ fn send_pad_state(
         *slot = pad.seq;
     }
     let pkt = Packet::encode_state(pad.net_id, pad.seq, new_state);
-    let _ = socket.send(&pkt);
+    tx_monitor.record_result(socket.send(&pkt), WARN_LOG_COOLDOWN, "UDP state send error");
     // Redundant instant send on button edges so a dropped UDP packet never leaves a button stuck
     if buttons_changed {
-        let _ = socket.send(&pkt);
+        tx_monitor.record_result(socket.send(&pkt), WARN_LOG_COOLDOWN, "UDP state send error");
     }
 
     pad.last_state = new_state;
@@ -263,9 +278,18 @@ fn broadcast_targets(port: u16) -> Vec<SocketAddr> {
     targets.into_iter().collect()
 }
 
-fn send_discovery(socket: &UdpSocket, targets: &[SocketAddr], pkt: &[u8]) {
+fn send_discovery(
+    socket: &UdpSocket,
+    targets: &[SocketAddr],
+    pkt: &[u8],
+    tx_monitor: &mut UdpTxMonitor,
+) {
     for &addr in targets {
-        let _ = socket.send_to(pkt, addr);
+        tx_monitor.record_result(
+            socket.send_to(pkt, addr),
+            WARN_LOG_COOLDOWN,
+            "UDP discovery send error",
+        );
     }
 }
 
@@ -307,11 +331,12 @@ pub fn discover_servers(port: u16) -> io::Result<Vec<DiscoveredServer>> {
     let mut found = Vec::new();
     let start = Instant::now();
     let mut last_send: Option<Instant> = None;
+    let mut tx_monitor = UdpTxMonitor::default();
     let mut buf = [0u8; 128];
 
     while start.elapsed() < DISCOVERY_WINDOW {
         if last_send.is_none_or(|t| t.elapsed() >= DISCOVERY_SEND_INTERVAL) {
-            send_discovery(&socket, &targets, &discover_pkt);
+            send_discovery(&socket, &targets, &discover_pkt, &mut tx_monitor);
             last_send = Some(Instant::now());
         }
 
@@ -675,17 +700,11 @@ impl HeartbeatState {
 }
 
 fn warn_protocol_mismatch(heartbeat: &mut HeartbeatState, found: u8) {
-    let now = Instant::now();
-    let cooling_down = heartbeat
-        .last_mismatch_warn
-        .is_some_and(|t| now.duration_since(t) < WARN_LOG_COOLDOWN);
-    if cooling_down {
-        return;
-    }
-    heartbeat.last_mismatch_warn = Some(now);
-    log_info(&format!(
+    maybe_log_throttled!(
+        &mut heartbeat.last_mismatch_warn,
+        WARN_LOG_COOLDOWN,
         "[WARN] Server uses protocol v{found}, but this client uses v{PROTOCOL_VERSION}. Update both machines from {RELEASES_URL}"
-    ));
+    );
 }
 
 fn handle_rumble_packet(
@@ -808,6 +827,7 @@ fn send_or_register_xinput_pad(
         session.socket,
         pad,
         &mut session.last_seq_by_net_id,
+        &mut session.tx_monitor,
         session.verbose,
         state,
         now,
@@ -890,6 +910,7 @@ fn poll_dinput_devices(
                 session.socket,
                 pad,
                 &mut session.last_seq_by_net_id,
+                &mut session.tx_monitor,
                 session.verbose,
                 new_state,
                 now,
@@ -900,6 +921,36 @@ fn poll_dinput_devices(
     }
     for key in disconnected.drain(..) {
         session.disconnect_pad(key);
+    }
+}
+
+/// Advances an absolute tick deadline and sleeps only for the remaining budget,
+/// avoiding cumulative drift from relative sleeps. Resets the deadline on stalls so
+/// the loop never burst-spins through missed ticks.
+#[cfg(target_os = "windows")]
+fn sleep_until_next_tick(next_tick: &mut Instant, session: &ClientSession<'_>) {
+    let step = if session.tracked.is_empty() {
+        EVENT_WAIT_TIMEOUT
+    } else {
+        WINDOWS_POLL_INTERVAL
+    };
+    *next_tick += step;
+    let loop_now = Instant::now();
+    if *next_tick <= loop_now {
+        *next_tick = loop_now;
+        return;
+    }
+    let remaining = next_tick.duration_since(loop_now);
+    let wait_timeout = compute_event_wait_timeout(
+        remaining,
+        session
+            .tracked
+            .values()
+            .filter(|p| p.pending_analog)
+            .map(|p| loop_now.duration_since(p.last_sent)),
+    );
+    if let Some(timeout) = wait_timeout {
+        thread::sleep(timeout);
     }
 }
 
@@ -938,24 +989,9 @@ fn run_client_windows(
         log_waiting_hint();
     }
 
+    let mut next_tick = Instant::now();
     while running.load(Ordering::Relaxed) {
-        let loop_now = Instant::now();
-        let base_timeout = if session.tracked.is_empty() {
-            EVENT_WAIT_TIMEOUT
-        } else {
-            WINDOWS_POLL_INTERVAL
-        };
-        let wait_timeout = compute_event_wait_timeout(
-            base_timeout,
-            session
-                .tracked
-                .values()
-                .filter(|p| p.pending_analog)
-                .map(|p| loop_now.duration_since(p.last_sent)),
-        );
-        if let Some(timeout) = wait_timeout {
-            thread::sleep(timeout);
-        }
+        sleep_until_next_tick(&mut next_tick, &session);
 
         if let Some(ref mut di) = dinput
             && last_dinput_enum.elapsed() >= DINPUT_ENUM_INTERVAL
@@ -996,8 +1032,16 @@ fn run_client_windows(
     xinput.stop_all_rumble();
     for pad in session.tracked.values() {
         let pkt = Packet::encode_disconnect(pad.net_id);
-        let _ = socket.send(&pkt);
-        let _ = socket.send(&pkt);
+        session.tx_monitor.record_result(
+            socket.send(&pkt),
+            WARN_LOG_COOLDOWN,
+            "UDP disconnect send error",
+        );
+        session.tx_monitor.record_result(
+            socket.send(&pkt),
+            WARN_LOG_COOLDOWN,
+            "UDP disconnect send error",
+        );
     }
 }
 
@@ -1058,6 +1102,7 @@ fn handle_gilrs_event(
                 session.socket,
                 pad,
                 &mut session.last_seq_by_net_id,
+                &mut session.tx_monitor,
                 session.verbose,
                 new_state,
                 Instant::now(),
@@ -1107,6 +1152,7 @@ fn flush_gilrs_pads(
             session.socket,
             pad,
             &mut session.last_seq_by_net_id,
+            &mut session.tx_monitor,
             session.verbose,
             new_state,
             now,
@@ -1202,8 +1248,16 @@ fn run_client_gilrs(
             had_rumble = true;
         }
         let pkt = Packet::encode_disconnect(pad.net_id);
-        let _ = socket.send(&pkt);
-        let _ = socket.send(&pkt);
+        session.tx_monitor.record_result(
+            socket.send(&pkt),
+            WARN_LOG_COOLDOWN,
+            "UDP disconnect send error",
+        );
+        session.tx_monitor.record_result(
+            socket.send(&pkt),
+            WARN_LOG_COOLDOWN,
+            "UDP disconnect send error",
+        );
     }
     // Give gilrs's 50 ms FF background thread one tick to send motor-off (0, 0) to hardware
     if had_rumble {
